@@ -1,0 +1,4 @@
+numpy
+scipy
+pyarrow
+huggingface_hub
