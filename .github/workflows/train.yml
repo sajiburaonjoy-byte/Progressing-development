@@ -71,6 +71,8 @@ jobs:
           pip install -r requirements.txt
 
       - name: quick tests (about 15 s; the slow stage-1 test is run by hand only)
+        env:
+          PYTHONPATH: .
         run: |
           python tests/test_all.py
           python tests/test_clean.py
