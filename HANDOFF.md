@@ -164,3 +164,44 @@ The workflow's four-run chain is configured in the repository. Updated files inc
 - The shard audio path is explicitly marked ephemeral because GitHub runners do not retain `data/_stream` between runs. The manifest preserves the exact FLEURS source file/revision/row locator and the normalized audio checksum for later rehydration.
 - The workflow no longer requests the FLEURS gender column.
 - Local test coverage includes repeated source IDs with distinct audio/text, checksum tampering, legacy-manifest migration, and duplicate prevention across epochs.
+
+
+## Sample-level voice reconstruction diagnostics (2026-12-02)
+
+- Stage-1 listening samples now also produce `out/sample_metrics.json`.
+- Each sample records normalized-log-mel acoustic reconstruction error, same-vocoder cleaned-input reference error, rendered model-output error, and the additional error introduced beyond the vocoder reference.
+- `report.txt` includes group-level reference/model-output summaries.
+- These values are diagnostic spectral distances, not perceptual MOS or proof of natural-sounding speech. Listening remains necessary.
+- The model architecture, checkpoint format, optimizer state, unit count, and training objective are unchanged; existing Stage-1 checkpoints remain resumable.
+
+## Vocoder reconstruction benchmark (2026-12-02)
+
+- Added `experiments/vocoder_benchmark.py` as an isolated CPU benchmark for the current Griffin-Lim/FGLA path.
+- It compares 64/128/256-bin mel inversion, 60-iteration Griffin-Lim, 100/300-iteration FGLA, and two oracle-phase references. Oracle-phase results are upper bounds only and cannot be used for normal inference because they require the reference waveform phase.
+- The script writes listening WAVs and `benchmark.json`, ranking methods by log-spectral distance and spectral convergence against the exact input waveform.
+- This experiment does not alter Stage-1 model weights, checkpoint format, optimizer state, training objective, or the production inference path. No candidate is promoted automatically; listening and held-out evaluation remain required.
+
+### Initial benchmark observations
+
+- On three available cleaned-input samples, the 256-bin mel analysis/synthesis round-trip produced lower log-spectral distance than the 64-bin and 128-bin candidates (approximately 2.75–2.81 dB in the tested 5-second excerpts). The 64-bin FGLA candidates were approximately 5.0–5.2 dB. This suggests that the current 64-bin spectral representation discards detail that a higher-resolution representation can preserve.
+- This is an analysis/synthesis ceiling probe on recorded WAVs, not a trained-model comparison: the 256-bin path receives a fresh 256-bin analysis of the reference waveform. It cannot be substituted directly for the current model's 64-bin predicted mel output, and it does not establish improved generated-voice naturalness.
+- More FGLA iterations (300 vs 100) did not materially improve the 64-bin round-trip in these excerpts. Therefore simply increasing iterations is not a justified next change.
+- `tests/test_all.py` and `tests/test_clean.py` pass. `tests/test_stage1.py` exceeded the available 200-second execution window; no pass/fail result was obtained for that suite.
+
+## Stage-1 resolution experiment preparation (2026-12-02)
+
+- Added `--n-mels {64,128,256}` to Stage-1 audio-only training.
+- 64-bin remains the default and retains the existing `unitae_s{stride}_k{K}.npz` checkpoint path for compatibility.
+- 128/256-bin experiments use independent checkpoints (`..._m128.npz`, `..._m256.npz`) and feature-cache keys, so they cannot overwrite or silently resume the 64-bin baseline.
+- `UnitAE` input/output dimensions follow the selected mel resolution. Sample synthesis and sample-level diagnostics use the same selected resolution.
+- GitHub Actions exposes `n_mels` and passes it through chained rounds.
+- Added `tests/test_resolution.py` for 64/128/256 feature shapes, model forward/loss, and cache separation.
+- This is an isolated Stage-1 experiment only. It does not add speaker identity conditioning, phoneme labels, Bengali character training, transcript alignment, or sentence reading.
+- Roadmap remains: Stage 1 = audio-only sound discovery/repetition across voices and speaking styles; Stage 2 = owner's voice recordings for Bengali vowel/consonant sound correspondence and recognition across unfamiliar speakers; Stage 3 = paired text/audio training for sentence and paragraph reading with reduced dependence on written transcripts.
+- Verification: `tests/test_resolution.py`, `tests/test_all.py`, `tests/test_clean.py`, and `tests/test_fleurs.py` pass; Python compile check passes; 2-step end-to-end Stage-1 smoke runs created separate 64/128/256 checkpoints. These smoke runs verify execution only, not model quality.
+- The long `tests/test_stage1.py` suite was not rerun in this change; the earlier handoff records that it exceeded the available execution window.
+
+
+### Run-order clarification
+
+For the current prototype, use `n_mels=64` first to continue the existing Stage-1 checkpoint. The 128/256 settings create new independent checkpoints; they are not drop-in upgrades of the 64-bin model. To compare resolutions scientifically, hold the audio corpus and evaluation samples constant. Do not move to Stage 2 or Stage 3 until Stage 1's audio-only speaking prototype has been evaluated and accepted.

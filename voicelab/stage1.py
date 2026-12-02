@@ -47,7 +47,7 @@ def list_files(roots):
     return sorted(out, key=lambda t: t[1])
 
 
-def mel_long(y, chunk=1875):
+def mel_long(y, n_mels=64, chunk=1875):
     """log-mel of a long signal in 30 s pieces (the plain STFT would need gigabytes for an hour of audio)."""
     C = 4 * audio.HOP
     yp = np.pad(y, (C, C), mode="reflect")
@@ -56,7 +56,7 @@ def mel_long(y, chunk=1875):
     for i in range(0, n, chunk):
         j = min(n, i + chunk)
         seg = yp[i * audio.HOP:(j + 3) * audio.HOP + C + 1]
-        out.append(audio.log_mel(seg)[4:4 + (j - i)])
+        out.append(audio.log_mel(seg, n_mels)[4:4 + (j - i)])
     m = np.concatenate(out)[:n]
     if len(m) < n:
         m = np.concatenate([m, np.repeat(m[-1:], n - len(m), 0)])
@@ -78,16 +78,16 @@ def cleaned(path, denoise):
     return c, (preprocess.level_stats(y), preprocess.level_stats(c), max(used))
 
 
-def load_file(path, cache, denoise=1.0):
+def load_file(path, cache, denoise=1.0, n_mels=64):
     st = os.stat(path)
-    key = hashlib.md5(f"{path}|{st.st_size}|{denoise}".encode()).hexdigest()
+    key = hashlib.md5(f"{path}|{st.st_size}|{denoise}|mel={n_mels}".encode()).hexdigest()
     cp = os.path.join(cache, key + ".npz")
     if os.path.exists(cp):
         z = np.load(cp)
         return z["mel"], z["act"], float(z["off"]), z["q"]
     y, q = cleaned(path, denoise)
     q = np.array([q[0][0], q[0][1], q[1][0], q[1][1], q[2]] if q else [np.nan] * 5)
-    lm = mel_long(y)
+    lm = mel_long(y, n_mels)
     act, off = activity(lm)
     os.makedirs(cache, exist_ok=True)
     np.savez(cp + ".tmp.npz", mel=lm, act=act, off=np.float64(off), q=q)
@@ -96,8 +96,8 @@ def load_file(path, cache, denoise=1.0):
 
 
 class Data:
-    def __init__(self, audio_dir, work, denoise=1.0, log=print):
-        self.denoise = denoise; self.quality = {}
+    def __init__(self, audio_dir, work, denoise=1.0, n_mels=64, log=print):
+        self.denoise = denoise; self.n_mels = int(n_mels); self.quality = {}
         files = list_files(audio_dir)
         if not files:
             raise SystemExit(f"no audio found in {audio_dir}")
@@ -117,7 +117,7 @@ class Data:
         win = {"train": [], "seen": [], "unseen": []}
         t0 = time.time()
         for fi, (s, p) in enumerate(files):
-            lm, act, off, q = load_file(p, os.path.join(work, "cache"), denoise)
+            lm, act, off, q = load_file(p, os.path.join(work, "cache"), denoise, self.n_mels)
             self.quality.setdefault(s, []).append(q)
             self.files.append((s, p)); self.mels.append(lm); self.offs.append(off)
             ck = np.concatenate([[0], np.cumsum(act)])
@@ -157,10 +157,11 @@ def lr_at(step):
     return 1e-3 * min(1.0, (step + 1) / 100)
 
 
-def train(D, work, K, stride, minutes, steps, t_start, log=print):
+def train(D, work, K, stride, n_mels, minutes, steps, t_start, log=print):
     ck = os.path.join(work, "ckpt"); os.makedirs(ck, exist_ok=True)
-    path = os.path.join(ck, f"unitae_s{stride}_k{K}.npz")
-    m = UnitAE(stride=stride, K=K); opt = nn.Adam(m.p); step = 0
+    suffix = "" if n_mels == 64 else f"_m{n_mels}"
+    path = os.path.join(ck, f"unitae_s{stride}_k{K}{suffix}.npz")
+    m = UnitAE(n_mels=n_mels, stride=stride, K=K); opt = nn.Adam(m.p); step = 0
     if os.path.exists(path):
         meta = m.load(path, opt); step = meta["step"]
         mean, std = np.array(meta["mean"], np.float32), np.array(meta["std"], np.float32)
@@ -205,9 +206,9 @@ def quantize(m, x):
 
 
 def evaluate(m, D, mean, std, out, step, seed=0):
-    rng = np.random.default_rng(seed); K = m.cfg["K"]; rep = {"step": step, "K": K, "stride": m.cfg["stride"]}
+    rng = np.random.default_rng(seed); K = m.cfg["K"]; rep = {"step": step, "K": K, "stride": m.cfg["stride"], "n_mels": m.cfg["n_mels"]}
     uses = np.zeros((len(D.spk_names), K))
-    lines = [f"stage-1 report  (step {step}, {K} units, {m.cfg['stride']*16} ms per unit)",
+    lines = [f"stage-1 report  (step {step}, {K} units, {m.cfg['stride']*16} ms per unit, {m.cfg['n_mels']} mel bins)",
              "error = mean |difference| of normalised log-mel, lower is better"]
     for g, label in (("train", "training audio"), ("seen", "held-out audio, voices seen in training"), ("unseen", "held-out audio, UNSEEN voices")):
         W = D.win[g]
@@ -249,12 +250,12 @@ def evaluate(m, D, mean, std, out, step, seed=0):
 
 def samples(m, D, mean, std, out, n=3, max_seconds=10.0):
     sd = os.path.join(out, "samples"); os.makedirs(sd, exist_ok=True)
-    rng = np.random.default_rng(1); done = 0
+    rng = np.random.default_rng(1); done = 0; metrics = []
     for g in ("unseen", "seen"):
         W = D.win[g]
         for s in (rng.permutation(len(W)) if len(W) else []):
             if done >= n:
-                return
+                break
             fi, a = W[s]
             L = min(int(max_seconds * audio.SR / audio.HOP), len(D.mels[fi]) - a - 1)
             if L < 250:
@@ -265,15 +266,51 @@ def samples(m, D, mean, std, out, n=3, max_seconds=10.0):
             raw = preprocess.load_any(D.files[fi][1])[start_sample:end_sample]
             heard = cleaned(D.files[fi][1], D.denoise)[0][start_sample:end_sample]
             tag = f"{g}_{D.files[fi][0]}_{done+1}"
-            # Render both the untouched cleaned-input mel and the model reconstruction through
-            # the same vocoder. Their difference isolates acoustic-model loss from vocoder loss.
-            input_vocoder = audio.fgla(audio.mel_to_mag(D.mels[fi][a:a + L]), None, 100)
-            wav = audio.fgla(audio.mel_to_mag(rec[0] * std + mean + D.offs[fi]), None, 100)
+            target_mel = D.mels[fi][a:a + L]
+            predicted_mel = rec[0] * std + mean + D.offs[fi]
+            input_vocoder = audio.fgla(audio.mel_to_mag(target_mel), None, 100)
+            wav = audio.fgla(audio.mel_to_mag(predicted_mel), None, 100)
             for nm, w in (("1_original", raw), ("2_cleaned_input", heard),
                           ("3_cleaned_input_vocoder_reference", input_vocoder),
                           ("4_repeated_by_model", wav)):
-                z, _ = master.master(w, -18.0, -1.0); audio.wavfile.write(os.path.join(sd, f"{tag}_{nm}.wav"), audio.SR, (z * 32767).astype(np.int16))
+                z, _ = master.master(w, -18.0, -1.0)
+                audio.wavfile.write(os.path.join(sd, f"{tag}_{nm}.wav"), audio.SR, (z * 32767).astype(np.int16))
+
+            # Compare both rendered outputs against the same cleaned-input target.
+            # The reference score estimates vocoder distortion; the model score includes
+            # both vocoder distortion and acoustic-model reconstruction error.
+            ref_mel = audio.log_mel(input_vocoder, D.n_mels)
+            out_mel = audio.log_mel(wav, D.n_mels)
+            nr = min(len(target_mel), len(ref_mel))
+            no = min(len(target_mel), len(out_mel))
+            na = min(rec.shape[1], x.shape[1])
+            metrics.append({
+                "sample": tag,
+                "group": g,
+                "source_group": str(D.files[fi][0]),
+                "duration_seconds": round((L - 1) * audio.HOP / audio.SR, 3),
+                "acoustic_model_l1_normalized_logmel": float(np.abs(rec[0, :na] - x[0, :na]).mean()),
+                "vocoder_reference_l1_logmel": float(np.abs(ref_mel[:nr] - target_mel[:nr]).mean()),
+                "model_output_l1_logmel": float(np.abs(out_mel[:no] - target_mel[:no]).mean()),
+                "model_added_error_over_vocoder": float(np.abs(out_mel[:no] - target_mel[:no]).mean() - np.abs(ref_mel[:nr] - target_mel[:nr]).mean())
+            })
             done += 1
+    result = {
+        "metric_note": "Lower is better. Vocoder reference measures rendering error alone; model output includes acoustic reconstruction plus vocoder error. These are diagnostic comparisons, not perceptual MOS scores.",
+        "samples": metrics,
+        "summary": {}
+    }
+    for group in ("unseen", "seen"):
+        rows = [r for r in metrics if r["group"] == group]
+        if rows:
+            result["summary"][group] = {
+                key: float(np.mean([r[key] for r in rows]))
+                for key in ("acoustic_model_l1_normalized_logmel", "vocoder_reference_l1_logmel",
+                            "model_output_l1_logmel", "model_added_error_over_vocoder")
+            }
+    with open(os.path.join(out, "sample_metrics.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2)
+    return result
 
 
 def main(argv=None):
@@ -281,18 +318,26 @@ def main(argv=None):
     ap.add_argument("--audio", nargs="+", default=["data/audio"], help="one or more audio folders"); ap.add_argument("--work", default="work"); ap.add_argument("--out", default="out")
     ap.add_argument("--minutes", type=float, default=300); ap.add_argument("--steps", type=int, default=0)
     ap.add_argument("--K", type=int, default=96); ap.add_argument("--stride", type=int, default=1)
+    ap.add_argument("--n-mels", type=int, choices=(64, 128, 256), default=64, help="acoustic representation resolution; each resolution has a separate checkpoint")
     ap.add_argument("--samples", type=int, default=3); ap.add_argument("--denoise", type=float, default=1.0); ap.add_argument("--no-train", action="store_true")
     a = ap.parse_args(argv)
     t_start = time.time()
-    D = Data(a.audio, a.work, a.denoise)
+    D = Data(a.audio, a.work, a.denoise, a.n_mels)
     data_ready = time.time()
     if a.no_train:
         a.minutes = 0
-    m, mean, std, step = train(D, a.work, a.K, a.stride, a.minutes, a.steps, t_start)
+    m, mean, std, step = train(D, a.work, a.K, a.stride, a.n_mels, a.minutes, a.steps, t_start)
     train_done = time.time()
     os.makedirs(a.out, exist_ok=True)
     evaluate(m, D, mean, std, a.out, step)
-    samples(m, D, mean, std, a.out, a.samples)
+    sample_report = samples(m, D, mean, std, a.out, a.samples)
+    if sample_report["samples"]:
+        with open(os.path.join(a.out, "report.txt"), "a", encoding="utf-8") as f:
+            f.write("\\nSample-level waveform diagnostics (lower is better; not perceptual MOS):\\n")
+            for group, vals in sample_report["summary"].items():
+                f.write(f"   {group}: vocoder reference {vals['vocoder_reference_l1_logmel']:.3f}; "
+                        f"model output {vals['model_output_l1_logmel']:.3f}; "
+                        f"additional model error {vals['model_added_error_over_vocoder']:+.3f}\\n")
     evaluation_done = time.time()
     timing = {
         "requested_wall_budget_minutes": float(a.minutes),
@@ -302,6 +347,7 @@ def main(argv=None):
         "total_stage1_process_seconds": round(evaluation_done - t_start, 3),
         "total_stage1_process_mm_ss": f"{int((evaluation_done-t_start)//60):02d}:{int((evaluation_done-t_start)%60):02d}",
         "training_steps": int(step),
+        "n_mels": int(a.n_mels),
         "training_windows": int(len(D.win["train"])),
         "seen_validation_windows": int(len(D.win["seen"])),
         "unseen_validation_windows": int(len(D.win["unseen"])),

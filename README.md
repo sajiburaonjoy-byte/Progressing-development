@@ -22,11 +22,16 @@ On the synthetic corpus: boundary error 1.78 -> 0.65 frames (oracle floor 0.62).
 ## Stage 1 — audio only (hear and repeat sounds, no text)
 
     python -m voicelab.ingest VIDEOS data/audio          # video/audio -> 16 kHz mono FLAC pieces (needs ffmpeg)
-    python -m voicelab.stage1 --audio data/audio --work work --out out --minutes 300
+    python -m voicelab.stage1 --audio data/audio --work work --out out --minutes 300 --n-mels 64
 
 Sub-folder name = speaker. Training resumes automatically; `out/report.txt` shows the error on held-out audio of
 voices seen in training and of UNSEEN voices (needs >= 4 speakers), plus listening samples (original vs repeated by
 the model, plus a same-vocoder cleaned-input reference; up to 10 seconds per sample) in `out/samples/`.
+`out/sample_metrics.json` compares each rendered model sample with its cleaned-input target and reports the
+same-vocoder reference error separately, so acoustic-model loss can be distinguished from vocoder distortion.
+These log-mel diagnostics are not perceptual MOS scores and should be interpreted alongside listening tests.
+
+For the isolated Stage-1 resolution experiment, run the same held-out audio and training budget with `--n-mels 128` or `--n-mels 256`. The 64-bin baseline keeps its original checkpoint filename; 128/256 use separate checkpoint files and resolution-specific feature caches. Never change `--n-mels` when resuming a checkpoint. Compare the resulting `report.json`, `sample_metrics.json`, and listening samples. This is still Stage 1 audio-only learning; it does not begin phoneme or text training.
 
 ## FLEURS Bengali (google/fleurs, bn_in) - fetched in shards, never all at once
 
@@ -82,3 +87,21 @@ Both files use source-file seconds for `start` and `end`. Keep each entry tied t
 `tools/termux_run.sh` (copy it to `~/run.sh`): `bash ~/run.sh test` = one short check run, `bash ~/run.sh full` = 4 chained runs
 (the workflow starts each next round itself; inputs `rounds`, `budget`), `bash ~/run.sh get` = download the newest results
 (`voicelab-results_*.zip` report + listening samples, `voicelab-ckpt_*.zip` model + cursor + transcripts) to the Download folder.
+
+### Vocoder reconstruction benchmark
+
+Run a controlled CPU comparison on a 16 kHz mono WAV:
+
+```bash
+python experiments/vocoder_benchmark.py input.wav --out vocoder_benchmark
+```
+
+The output directory contains listening WAVs and `benchmark.json`. Lower log-spectral distance and spectral convergence indicate a closer spectral match to the input. `oracle_phase_*` variants are reference-only upper bounds because they require the original waveform phase; they are not valid inference methods. This benchmark is isolated from Stage-1 training and does not alter checkpoints.
+
+
+### Stage-1 prototype run order
+
+1. First run the established 64-bin baseline with the existing 64-bin checkpoint. Keep `units=96` and `n_mels=64` unchanged when continuing that checkpoint.
+2. Do not select 128 or 256 merely to resume the 64-bin checkpoint: those are separate fresh experiments with independent checkpoints.
+3. Compare 128/256 only as controlled experiments after the 64-bin prototype result is archived. Keep the audio corpus, FLEURS shard/split, training time, units, and evaluation sample set fixed when comparing resolutions. A changed FLEURS cursor means a changed training corpus and is not a clean resolution-only comparison.
+4. This work remains Stage 1 audio-only prototype development. Stage 2 Bengali vowel/consonant learning and Stage 3 paired text/audio sentence and paragraph reading remain later stages.

@@ -170,6 +170,21 @@ def test_viterbi():
     assert (d == true).all() and viterbi_durations(np.zeros((6, 4))) is None
 
 
+def test_vocoder_benchmark_metrics():
+    from experiments.vocoder_benchmark import spectral_metrics
+    from voicelab import audio
+    t = np.arange(4096) / audio.SR
+    y = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.03 * np.sin(2 * np.pi * 660 * t)
+    same = spectral_metrics(y, y.copy())
+    shifted = spectral_metrics(y, np.roll(y, 12))
+    assert same["log_spectral_distance_db"] < 1e-8
+    assert same["spectral_convergence"] < 1e-8
+    assert shifted["log_spectral_distance_db"] >= 0.0
+    assert shifted["compared_frames"] > 0
+    print("vocoder benchmark metrics: PASS")
+
+
+
 if __name__ == "__main__":
     test_viterbi()
     test_mastering()
@@ -180,4 +195,5 @@ if __name__ == "__main__":
     test_new_speaker_only_moves_its_row()
     test_gradients()
     test_resume_is_exact()
+    test_vocoder_benchmark_metrics()
     print("ALL TESTS PASSED")

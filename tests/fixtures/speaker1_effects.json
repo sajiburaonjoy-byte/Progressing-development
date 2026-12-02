@@ -1,0 +1,13 @@
+{
+  "source": "speaker 1 video, 972.57 s, AAC 44.1 kHz stereo, one male speaker (pitch median 122 Hz, 5-95 pct 86-246 Hz)",
+  "speech_side_over_mid_db": {"median": -99.9, "p99_5": -75.0},
+  "effect_side_over_mid_db": -6,
+  "foreign_regions": [
+    {"start": 0.05, "end": 3.30, "type": "jingle+hit", "pure_effect_until": 3.20, "speech_starts": 3.25},
+    {"start": 191.34, "end": 192.10, "type": "effect", "pure_effect_until": 191.62, "speech_starts": 191.70}
+  ],
+  "digital_silence_from": 965.52,
+  "clipped_samples": 1545,
+  "first_tool_edit": "--start 3.20 --end 965.60 --mask 3.20-3.55 --cut 191.34-191.62 --mask 191.62-192.10",
+  "owner_verdict": "start edited well; overlap zones 3.20-3.55 s and 191.62-192.10 s still need work"
+}

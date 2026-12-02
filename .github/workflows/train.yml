@@ -17,6 +17,9 @@ on:
       units:
         description: "number of sound units (K); keep the same value to continue training"
         default: "96"
+      n_mels:
+        description: "Stage-1 acoustic resolution (64 baseline, 128/256 isolated experiments; keep fixed when resuming)"
+        default: "64"
       rounds:
         description: "how many runs in a row (1..5). Four runs at 110 minutes provide a 440-minute Stage-1 budget"
         default: "4"
@@ -72,6 +75,7 @@ jobs:
           python tests/test_all.py
           python tests/test_clean.py
           python tests/test_fleurs.py
+          python tests/test_resolution.py
 
       - name: restore checkpoint, cursor and manifest
         run: |
@@ -96,7 +100,8 @@ jobs:
         run: |
           mkdir -p data/_stream
           python -m voicelab.stage1 --audio data/audio data/_stream --work work --out out \
-            --minutes "$MINUTES" --K "${{ github.event.inputs.units || '96' }}"
+            --minutes "$MINUTES" --K "${{ github.event.inputs.units || '96' }}" \
+            --n-mels "${{ github.event.inputs.n_mels || '64' }}"
 
       - name: advance the FLEURS cursor (only reached when training worked)
         if: ${{ steps.shard.outcome == 'success' }}
@@ -169,7 +174,7 @@ jobs:
           if python3 -c "import sys;sys.exit(0 if float('$USED') + $MINUTES + 12 <= float('$BUDGET') else 1)"; then
             gh workflow run train.yml --ref "${{ github.ref_name }}" -f minutes="$MINUTES" -f rounds="$((ROUNDS - 1))" -f budget="$BUDGET" \
               -f fleurs_utts="${{ github.event.inputs.fleurs_utts || '1400' }}" -f fleurs_split="${{ github.event.inputs.fleurs_split || 'train' }}" \
-              -f units="${{ github.event.inputs.units || '96' }}"
+              -f units="${{ github.event.inputs.units || '96' }}" -f n_mels="${{ github.event.inputs.n_mels || '64' }}"
             echo "next round started"
           else
             echo "budget reached - chain stops here"

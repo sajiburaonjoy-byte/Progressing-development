@@ -12,6 +12,8 @@ from .nn import param
 
 class UnitAE:
     def __init__(self, n_mels=64, d=96, dz=32, K=96, seed=0, stride=1):
+        if n_mels not in (64, 128, 256):
+            raise ValueError("n_mels must be one of 64, 128, or 256")
         self.cfg = dict(n_mels=n_mels, d=d, dz=dz, K=K, stride=stride)
         rng = np.random.default_rng(seed)
         self.p = {}

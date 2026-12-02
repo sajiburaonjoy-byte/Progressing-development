@@ -47,6 +47,10 @@ def main():
     assert "unseen" in rep and "speaker_leak" in rep and len(rep["noise"]) == 6, rep
     wavs = os.listdir(os.path.join(out, "samples"))
     assert len(wavs) >= 4 and len(wavs) % 4 == 0 and any("unseen" in w for w in wavs), wavs
+    sample_metrics = json.load(open(os.path.join(out, "sample_metrics.json")))
+    assert sample_metrics["samples"] and "unseen" in sample_metrics["summary"], sample_metrics
+    assert all("vocoder_reference_l1_logmel" in row and "model_output_l1_logmel" in row
+               for row in sample_metrics["samples"]), sample_metrics
     assert all(any(name.endswith(f"_{n}.wav") for name in wavs) for n in ("1_original", "2_cleaned_input", "3_cleaned_input_vocoder_reference", "4_repeated_by_model")), wavs
     print("stage1 OK", {k: rep[k] for k in ("step", "units_used", "speaker_leak")}, rep["train"], rep["unseen"])
 
