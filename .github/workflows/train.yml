@@ -126,6 +126,18 @@ jobs:
             git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ckpt
           fi
 
+      - name: bundle checkpoint into results artifact
+        if: always()
+        run: |
+          mkdir -p out
+          if [ -d work/ckpt ]; then
+            rm -rf out/checkpoint_bundle
+            mkdir -p out/checkpoint_bundle
+            cp -r work/ckpt out/checkpoint_bundle/ckpt
+            [ -f work/state.json ] && cp work/state.json out/checkpoint_bundle/ || true
+            [ -d work/fleurs ] && cp -r work/fleurs out/checkpoint_bundle/fleurs || true
+          fi
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
