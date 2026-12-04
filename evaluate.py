@@ -14,7 +14,9 @@ for (tok, du, mel), r in zip(corp.items, rows):
     t = tok[None]; tm = np.ones(t.shape)
     loss, lm, ld = model.loss(t, tm, du[None], mel[None])
     l1.append(lm); base.append(np.abs(mel - 0).mean())          # baseline: always predict the mean mel
-    pm, pd = model.infer(list(tok))
+    ref_tok, ref_du, ref_mel = corp.items[0]
+    pm, pd = model.infer(list(tok), ref_mel=ref_mel,
+                         ref_frames_per_token=float(ref_du[1:-1].mean()))
     dur_err.append(abs(int(pd.sum()) - int(du.sum())) / du.sum())
     n = min(len(pm), len(mel))
     cmp_.append(np.abs(pm[:n] - mel[:n]).mean())
@@ -24,8 +26,10 @@ print(f"total-length error from predicted durations: {100*np.mean(dur_err):.1f}%
 
 # text sensitivity: two different sentences with the same structure
 a, b = rows[0]["text"], rows[1]["text"]
-wa, la, da = infer.synthesize(model, mean, std, a)
-wb, lb, db = infer.synthesize(model, mean, std, b)
+ref_tok, ref_du, ref_mel = corp.items[0]
+style_ref = dict(ref_mel=ref_mel, ref_frames_per_token=float(ref_du[1:-1].mean()))
+wa, la, da = infer.synthesize(model, mean, std, a, **style_ref)
+wb, lb, db = infer.synthesize(model, mean, std, b, **style_ref)
 n = min(len(la), len(lb))
 print("sentences:", a, "|", b)
 print(f"mel distance between the two outputs: {np.abs(la[:n]-lb[:n]).mean():.3f} (log-mel units)")

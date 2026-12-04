@@ -11,7 +11,10 @@ T = stage1.T
 
 
 def load_emulator(ckpt, K=96, stride=1):
-    m = UnitAE(stride=stride, K=K); meta = m.load(ckpt, nn.Adam(m.p))
+    import json
+    cfg = json.loads(bytes(np.load(ckpt)["meta"]).decode()).get("cfg", {})
+    kw = {k: v for k, v in cfg.items() if k in ("n_mels", "d", "dz", "K", "stride", "levels", "smooth", "unit_stride")} or dict(K=K, stride=stride)
+    m = UnitAE(**kw); meta = m.load(ckpt, nn.Adam(m.p))
     return m, np.array(meta["mean"], np.float32), np.array(meta["std"], np.float32)
 
 

@@ -33,6 +33,11 @@ def save_ckpt(path, model, opt, batcher, step, extra):
 def load_ckpt(path, model, opt, batcher):
     z = np.load(path)
     meta = json.loads(bytes(z["meta"]).decode())
+    old_cfg = meta.get("cfg", {})
+    if int(old_cfg.get("n_spk", 0)) != 0:
+        raise ValueError("checkpoint contains speaker-identity conditioning; use a fresh checkpoint directory for style-only training")
+    if bool(old_cfg.get("style", False)) != bool(model.cfg.get("style", False)):
+        raise ValueError("checkpoint style configuration differs; use a fresh checkpoint directory")
     for k in model.p:
         if "p/" + k not in z.files:            # parameter added in a later version: keep its init
             continue
@@ -47,11 +52,9 @@ def run(data, ckpt_dir, steps, bs=8, lr=2e-3, warmup=100, save_every=100, seed=0
     os.makedirs(ckpt_dir, exist_ok=True)
     corpus = Corpus(data)
     cfg = dict(cfg or {})
-    if cfg.get("n_spk") == "auto":
-        cfg["n_spk"] = len(corpus.spk_names)
+    cfg.setdefault("style", True)   # multi-speaker training learns style only, never a speaker-id embedding
+    cfg["n_spk"] = 0
     model = VoiceModel(cfg, seed=seed)
-    if model.cfg["n_spk"]:
-        model.spk_mean, model.spk_rate = corpus.speaker_stats(model.cfg["n_spk"])   # frozen at first creation
     opt = nn.Adam(model.p)
     batcher = Batcher(len(corpus), bs, seed)
     latest = os.path.join(ckpt_dir, "latest.npz")
@@ -59,8 +62,6 @@ def run(data, ckpt_dir, steps, bs=8, lr=2e-3, warmup=100, save_every=100, seed=0
     if os.path.exists(latest):
         meta = load_ckpt(latest, model, opt, batcher)
         step = meta["step"]
-        if "spk_mean" in meta:
-            model.spk_mean, model.spk_rate = np.array(meta["spk_mean"], np.float32), np.array(meta["spk_rate"], np.float32)
         if not quiet:
             print(f"resumed at step {step} (epoch {batcher.epoch})")
     stop = {"flag": False}
@@ -70,13 +71,13 @@ def run(data, ckpt_dir, steps, bs=8, lr=2e-3, warmup=100, save_every=100, seed=0
     if step == 0:
         log.write("step\tepoch\tloss\tmel_l1\tdur_mse\tproto_l1\tgrad_norm\tsec\n")
     extra = dict(mel_mean=corpus.mean.tolist(), mel_std=corpus.std.tolist(),
-                 spk_mean=model.spk_mean.tolist(), spk_rate=model.spk_rate.tolist(), spk_names=corpus.spk_names)
+                 training_speakers=len(corpus.spk_names), conditioning="speaker-neutral-style-only")
     end = step + steps
     t0 = time.time()
     while step < end and not stop["flag"]:
         ids = batcher.next()
         tok, tm, du, mel = corpus.batch(ids)
-        loss, lm, ld, lp = model.loss(tok, tm, du, mel, spk=corpus.batch_spk(ids) if model.cfg["n_spk"] else None)
+        loss, lm, ld, lp = model.loss(tok, tm, du, mel)
         loss.backward()
         gn = opt.step(lr_at(step, lr, warmup))
         step += 1

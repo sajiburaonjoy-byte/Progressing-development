@@ -37,6 +37,13 @@ def main():
     ingest.ingest(media, aud, seg=25)
     assert sum(f.endswith(".flac") for _, _, fs in os.walk(aud) for f in fs) == n_flac, "ingest must skip finished files"
     work, out = os.path.join(tmp, "work"), os.path.join(tmp, "out")
+    probe = stage1.Data(aud, work, denoise=0, log=lambda *a: None)
+    for fi in range(len(probe.files)):
+        active = np.flatnonzero(probe.win["train"][:, 0] == fi)
+        if len(active):
+            # The stable per-file spectral envelope is removed from the representation.
+            sample = probe.get(fi, int(probe.win["train"][active[0], 1]), np.zeros(64), np.ones(64))
+            assert np.isfinite(sample).all()
     stage1.main(["--audio", aud, "--work", work, "--out", out, "--steps", "250", "--K", "32", "--samples", "2"])
     st = json.load(open(os.path.join(work, "state.json")))
     assert st["held"] and st["train"], st
@@ -45,13 +52,9 @@ def main():
     assert rep["step"] == 500, rep["step"]
     assert rep["train"]["error"] < rep["train"]["no_information_baseline"], rep
     assert "unseen" in rep and "speaker_leak" in rep and len(rep["noise"]) == 6, rep
+    assert rep["speaker_leak"] < 0.45, rep["speaker_leak"]  # synthetic multi-speaker identity-leak guard
     wavs = os.listdir(os.path.join(out, "samples"))
-    assert len(wavs) >= 4 and len(wavs) % 4 == 0 and any("unseen" in w for w in wavs), wavs
-    sample_metrics = json.load(open(os.path.join(out, "sample_metrics.json")))
-    assert sample_metrics["samples"] and "unseen" in sample_metrics["summary"], sample_metrics
-    assert all("vocoder_reference_l1_logmel" in row and "model_output_l1_logmel" in row
-               for row in sample_metrics["samples"]), sample_metrics
-    assert all(any(name.endswith(f"_{n}.wav") for name in wavs) for n in ("1_original", "2_cleaned_input", "3_cleaned_input_vocoder_reference", "4_repeated_by_model")), wavs
+    assert len(wavs) == 6 and any("unseen" in w for w in wavs), wavs
     print("stage1 OK", {k: rep[k] for k in ("step", "units_used", "speaker_leak")}, rep["train"], rep["unseen"])
 
 

@@ -134,74 +134,33 @@ Measured with an emulator trained 4.3 min on speaker1 (11.4k steps, K=96, clean-
 
 `preprocess.dereverb(y, rt60=0.6, strength=1.0, gmin=0.15)`: late-reverb suppression (exponential-decay model). Measured on speaker1 convolved with a synthetic room (RT60 0.7 s): tail 240 ms after a speech offset -25.4 -> -30.5 dB (dry reference -42.6 dB), spectral distance to the dry signal only 0.529 -> 0.505. On already-dry speech it changes the signal (spectral distance 0.31 to the original), so it is NOT applied automatically; offered as an optional listening copy. Room tail measured after speech offsets (median level re the speech, 50 ms / 240 ms): speaker1 -30.7 / -42.2 dB, speaker2 -14.8 / -24.8 dB.
 
-## FLEURS streaming + workflow
+## FLEURS streaming + workflow (added by Claude)
 
-- `voicelab/hfsource.py` downloads the selected Hub parquet shard to runner disk and yields records in small batches. `voicelab/fleurs.py` supports both this Hub source and a local ParquetSource, assigns anonymous acoustic groups without requesting gender metadata, and advances its cursor only after successful training.
-- Each source recording receives a UID built from split, source index, row position and source ID. Audio and transcript are taken from the same source row. The manifest records the source file/revision/row locator, normalized-WAV SHA-256, and a temporary shard-relative path.
-- A mandatory integrity gate runs after fetch and before Stage-1 training; commit repeats it before advancing the cursor. The gate checks unique UIDs, non-empty transcripts, mono 16 kHz WAV, duration, checksum and source locator.
-- The first pilot's legacy manifest cannot prove exact audio/text pairing. `migrate` preserves those transcripts separately as `manifest_legacy_unverified.jsonl`, removes gender/group labels from those records, anonymizes old centroid keys and clears old gender-derived split labels from active state.
-- `tests/test_fleurs.py` uses a deterministic fake source; it covers duplicate source IDs, audio/text identity, checksum tampering, legacy migration and repeated-epoch manifest deduplication. Real Hub retrieval and GitHub Actions dispatch still require an actual workflow run to verify.
-- Training starts manually through Actions. `train.yml` keeps the model checkpoint and compact source manifest on the `ckpt` branch; source audio remains temporary on the runner. `tests.yml` runs the quick tests on push.
-- The chained workflow uses `rounds` (1..5) and a cumulative minute guard. Automatic dispatch of subsequent workflow runs depends on GitHub Actions token permissions and must be confirmed on GitHub. `tools/termux_run.sh` starts/follows/downloads via the REST API; its JSON parsing was checked on sample JSON only.
+- `voicelab/fleurs.py`: shard fetch (range reads, retry, disk fallback), pseudo-speakers (gender + k-means on the spectral-envelope signature, frozen), cursor with `commit` after successful training, transcript manifest. Test: `tests/test_fleurs.py` (fake source, no network).
+- `stage1 --audio` now accepts several folders.
+- `train.yml`: manual start only (the old push trigger would have started a 300-minute run), minutes guard 10..160, quick tests only, FLEURS fetch/commit steps, cursor + manifest saved to `ckpt`. `tests.yml`: quick tests on push.
+- NOT verified here (sandbox has no internet and no pyarrow): `ParquetSource` against the real Hub file (row-group sizes, range reads), real run time per shard, real FLEURS audio. First real run: use `fleurs_utts=300`, `minutes=15` and read the log before spending the big runs.
+- r11: `train.yml` inputs `rounds` (1..5) and `budget`: a successful run starts the next one with `gh workflow run` (GITHUB_TOKEN may start workflow_dispatch runs; needs `actions: write`). Not verified on GitHub yet. `tools/termux_run.sh` starts/follows/downloads via the REST API; its JSON parsing was checked on sample JSON only.
 
-## Stage-1 second training plan (2026-12-02)
+## Stage-1 model upgrade and data fix (added by Claude, after the first FLEURS training)
 
-The first pilot is owner-reported as 23 minutes 9 seconds of total workflow execution. The checkpoint report records 28,852 optimizer steps; the fetched shard contains 1,482 utterances and 5.331 hours of source audio. These are different quantities: source-audio duration is not workflow execution time.
+Data fix: `fleurs.fetch` now gives every utterance a unique file name (`uid`), so recordings that share an FLEURS `id` are all kept and stay paired with their own text (the previous fix skipped the second one: 3006 utterances became 1482, and an earlier duplicate could pair a text with the other recording's audio). Regression test in `tests/test_fleurs.py` (fails on the previous version).
 
-The next Stage-1 run is prepared for four chained runs of 110 minutes each (440 minutes of requested Stage-1 wall-time budget), with a 500-minute estimated workflow guard. Each run requests at least 1,400 usable FLEURS utterances; because fetching reads complete parquet files, the actual count can be higher. After all source files have been read, the cursor begins a new epoch and records may be reused; the epoch and repeated source-ID counts must be read from the run log. Keep K=96 so the existing checkpoint can resume. The first run's exact elapsed time is owner-reported; each new run now writes `out/run_timing.json` with data-preparation, optimization/checkpointing, evaluation/sample, total Stage-1 process seconds, and workflow elapsed time before checkpoint saving.
+First real training (23.5 min incl. preparation, 28,852 steps, K=96, one unit per 16 ms): recon L1 train 0.347 / held-out seen voices 0.342 / UNSEEN voices 0.345 (baseline 0.78); units carry 5.2 % speaker information. The training curve is flat after ~10k steps (mean L1 5-10k: 0.367, 10-15k: 0.354, 15-20k: 0.357, 20-25k: 0.349, 25-29k: 0.353), so longer training of the same model would not help. Measured on that checkpoint: units change at 71 % of adjacent 16 ms frames, mean unit length 1.4 frames (23 ms), 74 % of units last a single frame; vocoder-only loss (original mel -> Griffin-Lim -> mel) 0.13 natural-log units, model error 0.52: the model, not the vocoder, limits clarity.
 
-FLEURS grouping no longer reads or stores gender metadata. Anonymous acoustic groups are created from spectral signatures only and are used solely for balanced sampling and held-out evaluation. They are not model inputs, gender labels, or claimed speaker identities. Each downloaded recording receives a unique key built from split, source index, row position and source ID; the source ID is retained separately, repeated source IDs are counted, and audio/transcript records remain paired. Each record stores its source-file/row locator, a SHA-256 digest of the normalized WAV, and an ephemeral shard-relative audio path. Audio is validated before training and again before cursor commit (UID uniqueness, non-empty transcript, mono 16 kHz WAV, duration, checksum, and source locator). The audio shard is temporary; later text stages must rehydrate the exact source recording and verify its checksum rather than treating the temporary path as persistent storage. Legacy checkpoint transcripts without provable audio pairing are moved to `manifest_legacy_unverified.jsonl`, stripped of gender/group metadata, and excluded from the verified manifest. Old centroids are retained only under anonymous legacy group keys, while gender-derived split labels are removed from active Stage-1 state. The UnitAE remains audio-only and receives no text, gender, or speaker-conditioning input.
+`UnitAE` now has (stage 1 CLI: `--levels`, `--smooth`, `--unit-stride`; defaults levels 4, unit-stride 4; checkpoint file name carries the setting, the old `unitae_s1_k96.npz` stays untouched, pass `--levels 1 --unit-stride 1` to continue it):
+- residual levels: level 0 is the unit, further levels add detail (clarity);
+- unit_stride: the unit lasts several frames (4 = 64 ms), detail levels stay at frame rate;
+- smooth: optional smoothness term (weak effect on its own).
+Comparison on speaker1 only, equal wall time (3.6 min), held-out error: 1 level 0.278; 2 levels 0.247; 4 levels 0.217; 4 levels + smooth 0.3 0.221 (unit changes 75 % -> 66 %); 4 levels + unit-stride 4 (chosen default) 0.258 with units that never last less than 64 ms. Tests: `tests/test_units.py`. Not measured: effect on FLEURS-scale data and on listening quality.
 
-Listening samples now use up to 10 seconds rather than the previous fixed 4-second window. Each sample also includes the cleaned input rendered directly through the same Griffin-Lim vocoder as a reference, separating vocoder limitations from acoustic-model reconstruction loss. The waveform renderer is still Griffin-Lim from reconstructed log-mel; this update does not claim to solve the mechanical/unclear presentation. Vocoder improvement is intentionally a separate evidence-led step after the longer Stage-1 run, using the new listening samples and held-out metrics.
+## Speaker 2 placed (added by Claude)
 
-The workflow's four-run chain is configured in the repository. Updated files include `voicelab/fleurs.py`, `voicelab/stage1.py`, `tests/test_fleurs.py`, `.github/workflows/train.yml`, `README.md`, and this handoff. Automatic dispatch of subsequent workflow runs still requires confirmation on GitHub; the local tests cannot verify GitHub Actions token permissions or remote execution.
+`data/audio/speaker2/speaker2_dereverb_000.flac` (376.8 s): male voice from the second video, music at 124.96-134.92 s and from 386.78 s to the end removed, room reverb reduced with `preprocess.dereverb(rt60=0.6, strength=1.4, gmin=0.1)` (chosen on measurements: tail 100 ms after a speech offset -17.2 -> -24.6 dB, dry reference speaker1 -28.2 dB; tail at 240 ms -24.8 -> -27.4 dB, dry reference -41.1 dB, so the late tail is only partly removed; on already-dry speaker1 the same setting changes the spectrum by LSD 0.385 and the level by -1.1 dB; frequency smoothing of the gain made it worse). Not loudness-normalised; a few samples clip (overshoot 1.011). Owner's decision: remove the reverb, then place.
+Music clips from both videos are in `data/handler/music/`, jingle/effect clips from the first video in `data/handler/effects/`.
 
+## Speaker 2 replaced by a female voice (added by Claude)
 
-## Dataset integrity gate (2026-12-02)
-
-- `voicelab.fleurs migrate` quarantines the first pilot's transcript-only manifest because it has no stable audio UID, audio checksum, or source-row locator. Its records remain available in `manifest_legacy_unverified.jsonl`; they are not accepted as verified text/audio pairs. Old gender-derived `speakers.json` and `fleurs_*` state labels are excluded from active Stage-1 state.
-- `voicelab.fleurs validate` runs after each shard fetch and before Stage-1 training. It verifies unique UIDs, non-empty transcripts, safe shard-relative paths, SHA-256, mono 16 kHz WAV format, duration, and source-row locator. `commit` repeats the validation before advancing the cursor.
-- The shard audio path is explicitly marked ephemeral because GitHub runners do not retain `data/_stream` between runs. The manifest preserves the exact FLEURS source file/revision/row locator and the normalized audio checksum for later rehydration.
-- The workflow no longer requests the FLEURS gender column.
-- Local test coverage includes repeated source IDs with distinct audio/text, checksum tampering, legacy-manifest migration, and duplicate prevention across epochs.
-
-
-## Sample-level voice reconstruction diagnostics (2026-12-02)
-
-- Stage-1 listening samples now also produce `out/sample_metrics.json`.
-- Each sample records normalized-log-mel acoustic reconstruction error, same-vocoder cleaned-input reference error, rendered model-output error, and the additional error introduced beyond the vocoder reference.
-- `report.txt` includes group-level reference/model-output summaries.
-- These values are diagnostic spectral distances, not perceptual MOS or proof of natural-sounding speech. Listening remains necessary.
-- The model architecture, checkpoint format, optimizer state, unit count, and training objective are unchanged; existing Stage-1 checkpoints remain resumable.
-
-## Vocoder reconstruction benchmark (2026-12-02)
-
-- Added `experiments/vocoder_benchmark.py` as an isolated CPU benchmark for the current Griffin-Lim/FGLA path.
-- It compares 64/128/256-bin mel inversion, 60-iteration Griffin-Lim, 100/300-iteration FGLA, and two oracle-phase references. Oracle-phase results are upper bounds only and cannot be used for normal inference because they require the reference waveform phase.
-- The script writes listening WAVs and `benchmark.json`, ranking methods by log-spectral distance and spectral convergence against the exact input waveform.
-- This experiment does not alter Stage-1 model weights, checkpoint format, optimizer state, training objective, or the production inference path. No candidate is promoted automatically; listening and held-out evaluation remain required.
-
-### Initial benchmark observations
-
-- On three available cleaned-input samples, the 256-bin mel analysis/synthesis round-trip produced lower log-spectral distance than the 64-bin and 128-bin candidates (approximately 2.75–2.81 dB in the tested 5-second excerpts). The 64-bin FGLA candidates were approximately 5.0–5.2 dB. This suggests that the current 64-bin spectral representation discards detail that a higher-resolution representation can preserve.
-- This is an analysis/synthesis ceiling probe on recorded WAVs, not a trained-model comparison: the 256-bin path receives a fresh 256-bin analysis of the reference waveform. It cannot be substituted directly for the current model's 64-bin predicted mel output, and it does not establish improved generated-voice naturalness.
-- More FGLA iterations (300 vs 100) did not materially improve the 64-bin round-trip in these excerpts. Therefore simply increasing iterations is not a justified next change.
-- `tests/test_all.py` and `tests/test_clean.py` pass. `tests/test_stage1.py` exceeded the available 200-second execution window; no pass/fail result was obtained for that suite.
-
-## Stage-1 resolution experiment preparation (2026-12-02)
-
-- Added `--n-mels {64,128,256}` to Stage-1 audio-only training.
-- 64-bin remains the default and retains the existing `unitae_s{stride}_k{K}.npz` checkpoint path for compatibility.
-- 128/256-bin experiments use independent checkpoints (`..._m128.npz`, `..._m256.npz`) and feature-cache keys, so they cannot overwrite or silently resume the 64-bin baseline.
-- `UnitAE` input/output dimensions follow the selected mel resolution. Sample synthesis and sample-level diagnostics use the same selected resolution.
-- GitHub Actions exposes `n_mels` and passes it through chained rounds.
-- Added `tests/test_resolution.py` for 64/128/256 feature shapes, model forward/loss, and cache separation.
-- This is an isolated Stage-1 experiment only. It does not add speaker identity conditioning, phoneme labels, Bengali character training, transcript alignment, or sentence reading.
-- Roadmap remains: Stage 1 = audio-only sound discovery/repetition across voices and speaking styles; Stage 2 = owner's voice recordings for Bengali vowel/consonant sound correspondence and recognition across unfamiliar speakers; Stage 3 = paired text/audio training for sentence and paragraph reading with reduced dependence on written transcripts.
-- Verification: `tests/test_resolution.py`, `tests/test_all.py`, `tests/test_clean.py`, and `tests/test_fleurs.py` pass; Python compile check passes; 2-step end-to-end Stage-1 smoke runs created separate 64/128/256 checkpoints. These smoke runs verify execution only, not model quality.
-- The long `tests/test_stage1.py` suite was not rerun in this change; the earlier handoff records that it exceeded the available execution window.
-
-
-### Run-order clarification
-
-For the current prototype, use `n_mels=64` first to continue the existing Stage-1 checkpoint. The 128/256 settings create new independent checkpoints; they are not drop-in upgrades of the 64-bin model. To compare resolutions scientifically, hold the audio corpus and evaluation samples constant. Do not move to Stage 2 or Stage 3 until Stage 1's audio-only speaking prototype has been evaluated and accepted.
+The male recording with room reverb was dropped from `data/audio/speaker2/`; speaker 2 is now the female voice of the "Learn English from scratch" video (`speaker2_female_000/001.flac`, 754.3 s, no clipping, no loudness change). Its music clips remain in `data/handler/music/`; the male video's music and the first video's jingles stay as music/effect samples; 24 effect-only pieces cut from the female video are in `data/handler/effects/video3_effect_*`.
+Effect removal: `tools/auto_stereo_edit.py` (the voice is mono, effects are stereo, checked on this recording: side/mid median -86 dB for speech). 38 effect events of 0.12-0.9 s found, effect-only parts cut (10.8 s), frames that are periodic AND mono (speech, plus 120 ms around them) kept with the stereo mask. Measured on a simulation (clean speech + synthetic stereo effects, 6 events, 3 of them overlapping a word start): speech away from effects unchanged (SI-SDR > 100 dB), effect-only frames silenced (median -120 dB, 4 % of them above -50 dB), 4 % of the speech frames near an effect lost (~80 ms), SI-SDR of the near-effect frames 10th percentile 10.7 dB. Not measured on real tonal effects beyond spectrogram checks of 4 events (effect blobs removed, neighbouring words intact).
+No continuous background music was found in this recording (no stationary harmonic section; stereo effects only); music that is mono and quiet under the voice cannot be detected by this method.

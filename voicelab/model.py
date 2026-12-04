@@ -38,17 +38,17 @@ def regulate(durs, tmask):
 
 
 class VoiceModel:
-    """text -> (durations, log-mel), optionally conditioned on
-         * speaker  (cfg.n_spk > 0):  learned voice identity vector, one row per speaker
-         * style    (cfg.style):      global tone/energy/register/speed taken from a reference clip, measured
-                                      RELATIVE to that clip's speaker (so a style learned from other voices can
-                                      be applied to a new voice)
-         * text features (cfg.tfeat_dim > 0): per-token vectors from an external NLP component (nlp_hook.py)
+    """text -> (durations, log-mel), optionally conditioned on speaker-neutral style.
+
+    Speaker identity embeddings are intentionally disabled. A reference clip contributes
+    only relative spectral/prosodic variation and speaking rate, not its stable timbre.
     """
 
     def __init__(self, cfg=None, seed=0):
         self.cfg = dict(DEFAULT_CFG, **(cfg or {}))
         c, rng = self.cfg, np.random.default_rng(seed)
+        if int(c.get("n_spk", 0)) != 0:
+            raise ValueError("speaker identity embeddings are disabled; train with multiple speakers and style references only")
         self.p = {}
         d = c["d"]
 
@@ -79,14 +79,8 @@ class VoiceModel:
             conv("sty.c1", 5, c["n_mels"], c["d_ref"]); conv("sty.c2", 5, c["d_ref"], c["d_ref"])
             lin("sty.out", c["d_ref"] + 1, c["d_style"])
             lin("sty.enc", c["d_style"], d); lin("sty.dec", c["d_style"], d)
-        if c["n_spk"]:
-            self.p["spk.emb"] = param(rng.normal(0, 0.3, (c["n_spk"], d)))
-            lin("spk.enc", d, d); lin("spk.dec", d, d)
         if c["tfeat_dim"]:
             lin("tf.proj", c["tfeat_dim"], d)
-        k = max(1, c["n_spk"])
-        self.spk_mean = np.zeros((k, c["n_mels"]), np.float32)   # long-term mean (normalised) mel per speaker
-        self.spk_rate = np.zeros(k, np.float32)                  # mean log(frames per token) per speaker
 
     # -- helpers -------------------------------------------------------
     def _ln(self, x, n): return nn.layernorm(x, self.p[n + ".g"], self.p[n + ".be"])
@@ -112,21 +106,24 @@ class VoiceModel:
         return self._lin(h, "proto")
 
     def style_vec(self, ref_mel, ref_mask, log_rate):
-        """ref_mel (B,M,n_mels) normalised (speaker-relative if n_spk), ref_mask (B,M,1), log_rate (B,)."""
+        """Extract prosody/style only: remove each clip's stationary spectral envelope first.
+
+        This suppresses speaker-specific timbre while retaining frame-to-frame pitch,
+        energy, articulation and timing changes plus the speaking-rate descriptor.
+        """
+        mask = np.asarray(ref_mask, np.float32)
+        denom = np.maximum(mask.sum(1, keepdims=True), 1.0)
+        center = (np.asarray(ref_mel, np.float32) * mask).sum(1, keepdims=True) / denom
+        ref_mel = (np.asarray(ref_mel, np.float32) - center) * mask
         x = nn.relu(self._conv(nn.Tensor(ref_mel), "sty.c1"))
         x = nn.relu(self._conv(x, "sty.c2"))
         z = nn.concat_const(nn.masked_mean_time(x, ref_mask), np.asarray(log_rate)[:, None])
         return nn.tanh(self._lin(z, "sty.out"))
 
-    def spk_vec(self, spk):
-        return nn.embedding(np.asarray(spk, np.int64), self.p["spk.emb"])
-
-    def decode(self, h, idx, fm, pos, sv=None, sp=None):
+    def decode(self, h, idx, fm, pos, sv=None):
         x = nn.gather_rows(h, idx)
         if sv is not None:
             x = nn.add_seq_vec(x, self._lin(sv, "sty.dec"))
-        if sp is not None:
-            x = nn.add_seq_vec(x, self._lin(sp, "spk.dec"))
         x = nn.add(x, self._lin(nn.Tensor(pos), "pos"))
         x = nn.mul_const(x, fm)
         for i in range(self.cfg["n_dec"]):
@@ -135,69 +132,49 @@ class VoiceModel:
         return self._lin(self._ln(x, "final.ln"), "final.out")
 
     # -- training / inference -------------------------------------------
-    def loss(self, tokens, tmask, durs, mel, dur_weight=0.1, proto_weight=0.5, ref=None, spk=None, tfeat=None):
+    def loss(self, tokens, tmask, durs, mel, dur_weight=0.1, proto_weight=0.5, ref=None, tfeat=None):
         """mel is (B,M,n_mels) normalised; M must equal durs.sum(1).max() (padded).
-        Style reference = the utterance's own mel (minus its speaker's mean) unless ref=(mel,mask,log_rate)."""
+        Style reference = the utterance's own mel, normalised to remove its stationary spectral envelope,
+        unless ref=(mel,mask,log_rate) supplies a separate reference clip."""
         h = self.encode(tokens, tmask, tfeat)
         idx, fm, pos = regulate(durs, tmask)
-        sv = sp = None
-        if self.cfg["n_spk"]:
-            sp = self.spk_vec(spk)
-            h = nn.add_seq_vec(h, self._lin(sp, "spk.enc"))
+        sv = None
         if self.cfg["style"]:
             if ref is None:
                 n_tok = np.maximum(tmask.sum(1), 1.0)
                 lr = np.log(np.maximum((durs * tmask).sum(1) / n_tok, 1.0))
                 rm = mel[:, :idx.shape[1]]
-                if self.cfg["n_spk"]:
-                    rm = rm - self.spk_mean[spk][:, None, :]; lr = lr - self.spk_rate[spk]
                 sv = self.style_vec(rm, fm, lr)
             else:
                 sv = self.style_vec(*ref)
             h = nn.add_seq_vec(h, self._lin(sv, "sty.enc"))
         ld = self.predict_logdur(h)
-        pred = self.decode(h, idx, fm, pos, sv, sp)
+        pred = self.decode(h, idx, fm, pos, sv)
         l_mel = nn.masked_l1(pred, mel[:, :idx.shape[1]], fm)
         l_dur = nn.masked_mse(ld, np.log(np.maximum(durs, 1)), tmask)
         l_proto = nn.masked_l1(nn.gather_rows(self.predict_proto(h), idx), mel[:, :idx.shape[1]], fm)
         total = nn.scalar_add(nn.scalar_add(l_mel, l_dur, dur_weight), l_proto, proto_weight)
         return total, float(l_mel.data), float(l_dur.data), float(l_proto.data)
 
-    def infer(self, tokens, speed=1.0, ref_mel=None, ref_frames_per_token=None, spk=None, ref_spk=None, tfeat=None):
+    def infer(self, tokens, speed=1.0, ref_mel=None, ref_frames_per_token=None, tfeat=None):
         """tokens: list[int] -> normalised mel (M, n_mels), durations.
-        spk: voice to speak with.  ref_mel (+ its frames-per-token, + ref_spk = whose voice the reference is)
-        gives the STYLE; it is measured relative to its own speaker, then applied to `spk`."""
+        ref_mel (+ its frames-per-token) gives speaker-neutral STYLE only; no speaker identity is accepted."""
         with nn.no_grad():
             t = np.asarray(tokens, np.int64)[None, :]
             tm = np.ones(t.shape)
             h = self.encode(t, tm, None if tfeat is None else np.asarray(tfeat, np.float32)[None])
-            sv = sp = None
-            if self.cfg["n_spk"]:
-                sp = self.spk_vec([0 if spk is None else spk])
-                h = nn.add_seq_vec(h, self._lin(sp, "spk.enc"))
+            sv = None
             if self.cfg["style"]:
                 if ref_mel is None:
                     raise ValueError("this model is style-conditioned: pass ref_mel")
                 r = np.asarray(ref_mel, np.float32)[None]
                 lr = np.log(max(1.0, ref_frames_per_token or 6.0)) * np.ones(1)
-                if self.cfg["n_spk"]:
-                    rs = 0 if ref_spk is None else ref_spk
-                    r = r - self.spk_mean[rs][None, None, :]; lr = lr - self.spk_rate[rs]
                 sv = self.style_vec(r, np.ones((1, r.shape[1], 1)), lr)
                 h = nn.add_seq_vec(h, self._lin(sv, "sty.enc"))
             d = np.exp(self.predict_logdur(h).data) / speed
             d = np.maximum(1, np.rint(d)).astype(np.int64)
             idx, fm, pos = regulate(d, tm)
-            return self.decode(h, idx, fm, pos, sv, sp).data[0], d[0]
-
-    def add_speaker(self):
-        """Append a new voice (initialised at the mean of the known voices). Returns its id."""
-        E = self.p["spk.emb"]
-        E.data = np.concatenate([E.data, E.data.mean(0, keepdims=True)], 0)
-        self.spk_mean = np.concatenate([self.spk_mean, self.spk_mean.mean(0, keepdims=True)], 0)
-        self.spk_rate = np.concatenate([self.spk_rate, [self.spk_rate.mean()]]).astype(np.float32)
-        self.cfg["n_spk"] += 1
-        return self.cfg["n_spk"] - 1
+            return self.decode(h, idx, fm, pos, sv).data[0], d[0]
 
     def n_params(self):
         return int(sum(p.data.size for p in self.p.values()))

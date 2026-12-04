@@ -5,7 +5,7 @@ import shutil
 import time
 
 REPO, CONFIG, REV = "google/fleurs", "bn_in", "refs/convert/parquet"
-COLS = ["id", "path", "audio", "transcription", "raw_transcription", "num_samples"]
+COLS = ["id", "path", "audio", "transcription", "raw_transcription", "gender", "num_samples"]
 
 
 class HubSource:
@@ -16,7 +16,6 @@ class HubSource:
         names = HfApi(token=token).list_repo_files(REPO, repo_type="dataset", revision=REV)
         pre = f"{CONFIG}/{split}/"
         self.files = sorted(f for f in names if f.startswith(pre) and f.endswith(".parquet"))
-        self.revision = REV
         if not self.files:
             raise SystemExit(f"no parquet files for {CONFIG}/{split} on branch {REV}")
         self.sizes = [None] * len(self.files)

@@ -18,3 +18,5 @@ jobs:
           python tests/test_clean.py
           python tests/test_fleurs.py
           python tests/test_handler.py
+          python tests/test_speech_music.py
+          python tests/test_separator.py

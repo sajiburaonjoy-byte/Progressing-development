@@ -8,6 +8,11 @@ on:
         type: choice
         options: [train, prepare, accept]
         default: train
+      target:
+        description: "what to train: classifier (finds voice/music/effects/noise) or separator (optional: pulls the voice out of music/effects)"
+        type: choice
+        options: [classifier, separator]
+        default: classifier
       minutes:
         default: "200"
       accept:
@@ -23,14 +28,14 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12", cache: pip}
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg && pip install -r requirements.txt
-      - run: python tests/test_handler.py
+      - run: python tests/test_handler.py && python tests/test_separator.py
       - name: restore handler checkpoint
         run: |
           mkdir -p work
           if git fetch --depth=1 origin handler-ckpt; then git archive FETCH_HEAD | tar -x -C work; fi
       - name: train
         if: github.event.inputs.mode == 'train'
-        run: python -m voicelab.handler train --data data/handler --work work --minutes ${{ github.event.inputs.minutes || '200' }}
+        run: python -m voicelab.handler train --data data/handler --work work --minutes ${{ github.event.inputs.minutes || '200' }} --target ${{ github.event.inputs.target || 'classifier' }}
       - name: prepare incoming media
         if: github.event_name == 'push' || github.event.inputs.mode == 'prepare'
         run: |

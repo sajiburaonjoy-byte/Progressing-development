@@ -1,0 +1,87 @@
+[
+ {
+  "file": "speaker3_denoised_000.flac",
+  "seconds": 600.05,
+  "strength": [
+   0.4,
+   0.4
+  ],
+  "noise_db": [
+   -56.6,
+   -62.5
+  ],
+  "speech_db": [
+   -9.0,
+   -9.1
+  ],
+  "snr_db": [
+   47.6,
+   53.5
+  ],
+  "speech_rms_change_db": -0.02,
+  "peak": 0.263
+ },
+ {
+  "file": "speaker3_denoised_001.flac",
+  "seconds": 599.98,
+  "strength": [
+   0.4
+  ],
+  "noise_db": [
+   -60.5,
+   -68.1
+  ],
+  "speech_db": [
+   -9.3,
+   -9.3
+  ],
+  "snr_db": [
+   51.2,
+   58.8
+  ],
+  "speech_rms_change_db": -0.02,
+  "peak": 0.267
+ },
+ {
+  "file": "speaker3_denoised_002.flac",
+  "seconds": 599.98,
+  "strength": [
+   0.4
+  ],
+  "noise_db": [
+   -55.1,
+   -60.6
+  ],
+  "speech_db": [
+   -9.0,
+   -9.1
+  ],
+  "snr_db": [
+   46.1,
+   51.5
+  ],
+  "speech_rms_change_db": -0.0,
+  "peak": 0.27
+ },
+ {
+  "file": "speaker3_denoised_003.flac",
+  "seconds": 552.92,
+  "strength": [
+   0.4
+  ],
+  "noise_db": [
+   -55.7,
+   -61.3
+  ],
+  "speech_db": [
+   -9.0,
+   -9.0
+  ],
+  "snr_db": [
+   46.7,
+   52.3
+  ],
+  "speech_rms_change_db": -0.01,
+  "peak": 0.282
+ }
+]

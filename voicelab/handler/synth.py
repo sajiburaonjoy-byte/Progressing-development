@@ -115,6 +115,8 @@ def _source_paths(data_root):
         for root in dirs:
             if os.path.isdir(root):
                 for base, _, files in os.walk(root):
+                    if kind == "speech" and os.path.exists(os.path.join(base, ".situation")):
+                        continue          # recordings with music/effects are situations, not clean voice stems
                     paths.extend(os.path.join(base, f) for f in files if f.lower().endswith(MEDIA) and not f.endswith(".side.flac"))
         result[kind] = tuple(sorted(set(paths)))
     return result

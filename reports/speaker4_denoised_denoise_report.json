@@ -1,0 +1,23 @@
+[
+ {
+  "file": "speaker4_denoised_000.flac",
+  "seconds": 341.8,
+  "strength": [
+   0.6
+  ],
+  "noise_db": [
+   -20.1,
+   -29.8
+  ],
+  "speech_db": [
+   1.2,
+   -0.5
+  ],
+  "snr_db": [
+   21.2,
+   29.3
+  ],
+  "speech_rms_change_db": -0.69,
+  "peak": 0.98
+ }
+]

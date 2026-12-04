@@ -1,0 +1,59 @@
+{
+  "source": "data/audio/speaker2/speaker2_female_001.flac",
+  "output": "data/audio/speaker2/speaker2_female_001.flac",
+  "sample_rate": 16000,
+  "duration_s": 154.27475,
+  "candidate_events": 5,
+  "applied_events": 2,
+  "min_correlation": 0.1,
+  "segment_time_offset_s": 600.0,
+  "events": [
+    {
+      "file": "video3_effect_611.12s.flac",
+      "expected_time_s": 611.12,
+      "segment_expected_time_s": 11.120000000000005,
+      "matched_time_s": 8.0973,
+      "correlation": 0.0809,
+      "duration_s": 0.48,
+      "status": "skip_low_confidence"
+    },
+    {
+      "file": "video3_effect_621.96s.flac",
+      "expected_time_s": 621.96,
+      "segment_expected_time_s": 21.960000000000036,
+      "matched_time_s": 19.7407,
+      "correlation": 0.2544,
+      "duration_s": 0.4,
+      "side_to_mid_db": -1.77,
+      "status": "masked"
+    },
+    {
+      "file": "video3_effect_641.76s.flac",
+      "expected_time_s": 641.76,
+      "segment_expected_time_s": 41.75999999999999,
+      "matched_time_s": 43.1867,
+      "correlation": 0.3164,
+      "duration_s": 0.4,
+      "side_to_mid_db": -2.29,
+      "status": "masked"
+    },
+    {
+      "file": "video3_effect_645.44s.flac",
+      "expected_time_s": 645.44,
+      "segment_expected_time_s": 45.440000000000055,
+      "matched_time_s": 44.2159,
+      "correlation": 0.088,
+      "duration_s": 0.6,
+      "status": "skip_low_confidence"
+    },
+    {
+      "file": "video3_effect_660.28s.flac",
+      "expected_time_s": 660.28,
+      "segment_expected_time_s": 60.27999999999997,
+      "matched_time_s": 61.5246,
+      "correlation": 0.0641,
+      "duration_s": 0.64,
+      "status": "skip_low_confidence"
+    }
+  ]
+}

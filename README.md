@@ -1,10 +1,14 @@
 # voicelab — own text->speech model, NumPy only, CPU, resumable
 
 Pipeline: text -> fixed Bengali vocab -> conv encoder -> duration predictor -> length regulator
--> conv decoder -> log-mel -> Griffin-Lim -> wav.
+-> style-conditioned conv decoder -> log-mel -> Griffin-Lim -> wav.
+
+Speaker identity embeddings are disabled. Multi-speaker training learns a shared output voice;
+a reference WAV supplies only speaker-neutral style/tone (relative pitch movement, energy,
+articulation and timing). The reference's stable spectral envelope is removed before style encoding.
 
     python -m voicelab.train --data DATA --ckpt CKPT --steps 500   # run N MORE steps; repeat any time
-    python -m voicelab.infer --ckpt CKPT/latest.npz --text "..." --out out.wav
+    python -m voicelab.infer --ckpt CKPT/latest.npz --text "..." --style-ref reference.wav --out out.wav
     python tests/test_all.py                                        # gradient check + exact-resume test
 
 DATA = manifest.jsonl ({"id","text","wav","durs"?}) + wavs (16 kHz mono); run `data.prepare(DATA)` once.
@@ -22,42 +26,31 @@ On the synthetic corpus: boundary error 1.78 -> 0.65 frames (oracle floor 0.62).
 ## Stage 1 — audio only (hear and repeat sounds, no text)
 
     python -m voicelab.ingest VIDEOS data/audio          # video/audio -> 16 kHz mono FLAC pieces (needs ffmpeg)
-    python -m voicelab.stage1 --audio data/audio --work work --out out --minutes 300 --n-mels 64
+    python -m voicelab.stage1 --audio data/audio --work work --out out --minutes 300
 
-Sub-folder name = speaker. Training resumes automatically; `out/report.txt` shows the error on held-out audio of
-voices seen in training and of UNSEEN voices (needs >= 4 speakers), plus listening samples (original vs repeated by
-the model, plus a same-vocoder cleaned-input reference; up to 10 seconds per sample) in `out/samples/`.
-`out/sample_metrics.json` compares each rendered model sample with its cleaned-input target and reports the
-same-vocoder reference error separately, so acoustic-model loss can be distinguished from vocoder distortion.
-These log-mel diagnostics are not perceptual MOS scores and should be interpreted alongside listening tests.
-
-For the isolated Stage-1 resolution experiment, run the same held-out audio and training budget with `--n-mels 128` or `--n-mels 256`. The 64-bin baseline keeps its original checkpoint filename; 128/256 use separate checkpoint files and resolution-specific feature caches. Never change `--n-mels` when resuming a checkpoint. Compare the resulting `report.json`, `sample_metrics.json`, and listening samples. This is still Stage 1 audio-only learning; it does not begin phoneme or text training.
+Sub-folder name = speaker. Training resumes automatically; each recording's stable spectral envelope is
+normalised away before learning, while dynamic pitch/energy movement and timing remain. The default
+single-level codebook and temporal latent smoothing reduce code flicker. `out/report.txt` reports
+speaker leakage in the base units and held-out reconstruction; listening samples use a shared neutral
+spectral baseline rather than restoring the source speaker's timbre.
 
 ## FLEURS Bengali (google/fleurs, bn_in) - fetched in shards, never all at once
 
-    python -m voicelab.fleurs fetch --split train --n 1400 --out data/_stream --work work
-    python -m voicelab.fleurs validate --work work --audio-root data/_stream
+    python -m voicelab.fleurs fetch --split train --n 1000 --out data/_stream --work work
     python -m voicelab.stage1 --audio data/audio data/_stream --work work --out out --minutes 110
-    python -m voicelab.fleurs commit --work work --minutes-used 0 --audio-root data/_stream
+    python -m voicelab.fleurs commit --work work --minutes-used 120      # cursor moves only after training worked
 
-The Hub parquet shard is downloaded to runner disk and processed in small batches; the normalized audio goes to the git-ignored
-scratch folder `data/_stream` and disappears with the runner. Only the model, cursor and compact transcript/source manifest are saved
-to branch `ckpt`. FLEURS gender metadata is not requested. Anonymous acoustic groups are made from voice signatures only and are
-used only for balanced sampling and held-out evaluation, never as model inputs or voice identities. Each recording gets a unique
-key from split, source index, row position and source ID, so repeated IDs cannot overwrite one another or mispair transcripts.
-Before training and again before cursor commit, validation checks UID uniqueness, transcript presence, mono 16 kHz WAV format,
-duration, SHA-256 and source-row locator. The manifest stores an ephemeral shard path plus the exact source file/revision/row locator
-and checksum; later text stages must rehydrate the same recording and verify the checksum. Old pilot records without provable audio
-pairing are preserved separately in `manifest_legacy_unverified.jsonl` and excluded from the verified manifest. Run
-`python -m voicelab.fleurs migrate --work work` after restoring an older checkpoint; the workflow does this automatically.
-Stage 1 does not read transcripts.
+The Hub file is read row group by row group (range reads); the shard goes to the git-ignored scratch folder `data/_stream`
+and disappears with the runner. Only the model, the cursor and the transcript manifest (a few MB) are saved to branch `ckpt`.
+FLEURS has no speaker id: pseudo-speakers = gender + clustered voice signature (centroids frozen after the first shard), so
+the "unseen voice" test means a held-out voice GROUP. Transcripts are stored in `work/fleurs/manifest.jsonl` for stages 2/3.
 FLEURS bn_in is Bengali as spoken in India, read speech, CC-BY-4.0; add Bangladeshi voices (own recordings, videos) for the accent.
 
 ## GitHub
 
 Training starts ONLY by hand (Actions -> train -> Run workflow; inputs: minutes 10..160, FLEURS utterances per run, units). It runs
 the quick tests (~15 s), restores `ckpt`, fetches the next FLEURS shard, trains, advances the cursor, saves `ckpt` and uploads `out/`.
-A push only runs `tests.yml` (about 1 minute). The prepared Stage-1 long run defaults to 4 chained runs × 110 minutes = 440 minutes of Stage-1 wall-time budget, with a 500-minute workflow guard. Each run requests at least 1,400 usable FLEURS utterances (whole parquet files may return more); after the source split is exhausted, the cursor starts a new epoch and reuses its recordings. Keep K=96 to resume the same checkpoint. The first pilot was owner-reported as 23:09 total workflow execution; `out/run_timing.json` now separates data preparation, optimization/checkpointing and evaluation time, and records workflow elapsed time before checkpoint saving.
+A push only runs `tests.yml` (about 1 minute). Plan for the free 2000 min/month: 4 runs x 110 min = about 440 min.
 
 
 ## Audio handler
@@ -88,20 +81,36 @@ Both files use source-file seconds for `start` and `end`. Keep each entry tied t
 (the workflow starts each next round itself; inputs `rounds`, `budget`), `bash ~/run.sh get` = download the newest results
 (`voicelab-results_*.zip` report + listening samples, `voicelab-ckpt_*.zip` model + cursor + transcripts) to the Download folder.
 
-### Vocoder reconstruction benchmark
+## Current style/tone and audio-cleanup safeguards
 
-Run a controlled CPU comparison on a 16 kHz mono WAV:
+- Text-model training removes each utterance's stationary per-frequency spectral envelope before learning the acoustic target. The style reference is used for relative pitch/energy movement, articulation and speaking rate; stable speaker timbre is not a training target. Speaker-ID embeddings remain disabled.
+- Stage 1 adds a small batch-level speaker-mean invariance penalty. The report still measures residual speaker leakage; identity-free behaviour is not assumed merely because speaker-ID embeddings are absent.
+- Synthetic listening samples use light temporal log-mel smoothing and coherent Griffin-Lim phase initialization to reduce frame-to-frame flutter.
+- The female speaker's two FLAC segments are metadata-repaired and effect-cleaned conservatively using paired mid/side snippets. See `reports/speaker2_effect_cleanup_000.json` and `reports/speaker2_effect_cleanup_001.json` for the exact edits and skipped low-confidence events.
 
-```bash
-python experiments/vocoder_benchmark.py input.wav --out vocoder_benchmark
-```
+## Speech over background music (stage 1)
 
-The output directory contains listening WAVs and `benchmark.json`. Lower log-spectral distance and spectral convergence indicate a closer spectral match to the input. `oracle_phase_*` variants are reference-only upper bounds because they require the original waveform phase; they are not valid inference methods. This benchmark is isolated from Stage-1 training and does not alter checkpoints.
+Owner decision: the model should also learn the situation (background music, effects, room) of a recording, so real recordings with music
+are trained AS THEY ARE (speaker5 = video 2, speaker6 = video 4; all four video speakers are male, all different). A folder that contains a
+file named `.asis` skips the stage-1 denoise (speaker3..6 have one; the stationary-noise subtraction would eat the music). No separation or
+extra filtering is applied. Optional extra: synthetic mixing, i.e. clean speakers + music as input with the clean speech as target
+(off by default; useful if a later stage should hear speech through music while ignoring it):
 
+    python -m voicelab.stage1 --audio data/audio --work work --out out --minutes 300 --music-prob 0.5 [--music-dir data/handler/music] [--music-snr 3 25]
 
-### Stage-1 prototype run order
+With `--music-prob p`, a fraction p of the training windows get background music (real clips from `--music-dir`, procedural music as fallback;
+speech-to-music 3..25 dB, new music/level every ~15 s, deterministic per file). The input carries the music, the target is the clean speech's
+neutral log-mel, so the units must keep pitch movement, energy, articulation and timing and ignore the music. `out/report.txt` adds the
+error with music next to the clean-input error. Speaker-ID embeddings stay disabled. Test: `python tests/test_speech_music.py`.
 
-1. First run the established 64-bin baseline with the existing 64-bin checkpoint. Keep `units=96` and `n_mels=64` unchanged when continuing that checkpoint.
-2. Do not select 128 or 256 merely to resume the 64-bin checkpoint: those are separate fresh experiments with independent checkpoints.
-3. Compare 128/256 only as controlled experiments after the 64-bin prototype result is archived. Keep the audio corpus, FLEURS shard/split, training time, units, and evaluation sample set fixed when comparing resolutions. A changed FLEURS cursor means a changed training corpus and is not a clean resolution-only comparison.
-4. This work remains Stage 1 audio-only prototype development. Stage 2 Bengali vowel/consonant learning and Stage 3 paired text/audio sentence and paragraph reading remain later stages.
+Extracted-audio tool: `python -m voicelab.handler extract SRC DST` (mid + side), `python tools/denoise_videos.py RAW OUT PREFIX --strength S`.
+
+## Situations and effects (stage 1) and the optional separator
+
+Owner decision: the model also learns studio effects, background music and the room, because nobody can know in what situation a user's own audio was recorded.
+- Real recordings with music (speaker5, speaker6) are trained as they are; their folders carry `.asis` (no stage-1 denoise) and `.situation` (never used as a clean voice stem by the handler/separator).
+- `--situation-prob P` (workflow input `situation`, default 0.3): a share P of the training windows get music and real sound-effect clips (`data/handler/effects`, procedural fallback) added; input = target = the whole mixture, so effects and music are learned too. `--music-prob` (clean-target variant) is still there but off.
+- Optional separator for people who do want the voice without music/effects: `python -m voicelab.handler train --target separator --minutes 60` (workflow `audio-handler`, input `target`), then `python -m voicelab.handler separate FILE_OR_DIR OUT_DIR` writes `NAME.speech.flac` and `NAME.rest.flac` (speech + rest = the original). It refuses to run without a trained checkpoint. Quality is reported as SI-SDR improvement per scenario in `work/handler/separator.tsv` and the training result.
+- `train.yml` now defaults to local audio only (`fleurs_utts` = 0) and counts its own minutes for chained rounds.
+
+Owner decision: speakers 1-6 are all trained on, none is held out. `--train-speakers speaker1 ... speaker6` (set in `train.yml`) keeps them out of the unseen-voice test and frees any speaker an earlier run had held out. With no held-out speaker the report shows "UNSEEN voices (none)"; seen-voice held-out windows (other parts of the same recordings) are still reported. To get an unseen-voice test again, remove the flag or name fewer speakers.

@@ -1,6 +1,7 @@
 """STFT / log-mel / Griffin-Lim vocoder (NumPy only, CPU)."""
 import numpy as np
 from scipy.io import wavfile
+from scipy.ndimage import gaussian_filter1d
 
 SR, N_FFT, HOP, N_MELS, FMIN, FMAX = 16000, 1024, 256, 64, 50.0, 7600.0
 WIN = np.hanning(N_FFT + 1)[:-1]
@@ -60,10 +61,22 @@ def log_mel(y, n_mels=None):
     return np.log(np.maximum(np.abs(stft(y)) @ mel_bank(n_mels)[0].T, 1e-5))
 
 
+def smooth_log_mel(logmel, sigma=0.55):
+    """Light temporal smoothing to reduce frame-to-frame spectral flicker without heavy smearing."""
+    x = np.asarray(logmel, np.float64)
+    if sigma <= 0 or len(x) < 3:
+        return x.copy()
+    return gaussian_filter1d(x, sigma=float(sigma), axis=0, mode="nearest")
+
+
 def griffin_lim(logmel, iters=48, seed=0):
     mag = mel_to_mag(logmel)
-    rng = np.random.default_rng(seed)
-    S = mag * np.exp(2j * np.pi * rng.random(mag.shape))
+    # Coherent bin-centred phase progression is a more stable starting point than
+    # independent random phase in every frame (which can sound fluttery).
+    frame = np.arange(mag.shape[0], dtype=np.float64)[:, None]
+    bins = np.arange(mag.shape[1], dtype=np.float64)[None, :]
+    phase = 2.0 * np.pi * frame * bins * (HOP / N_FFT)
+    S = mag * np.exp(1j * phase)
     length = HOP * (mag.shape[0] - 1)
     for _ in range(iters):
         y = istft(S, length)
@@ -97,7 +110,10 @@ def fgla(mag, phase0=None, iters=100, alpha=0.99, seed=0):
     """Fast Griffin-Lim (momentum). phase0: initial phase (frames x bins) or None for random."""
     n = mag.shape[0]
     if phase0 is None:
-        phase0 = 2 * np.pi * np.random.default_rng(seed).random(mag.shape)
+        # Keep phase evolution continuous from frame to frame for each FFT bin.
+        frame = np.arange(mag.shape[0], dtype=np.float64)[:, None]
+        bins = np.arange(mag.shape[1], dtype=np.float64)[None, :]
+        phase0 = 2.0 * np.pi * frame * bins * (HOP / N_FFT)
     length = HOP * (n - 1)
     c_prev = mag * np.exp(1j * phase0); t = c_prev
     for _ in range(iters):

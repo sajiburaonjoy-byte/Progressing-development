@@ -47,7 +47,7 @@ def list_files(roots):
     return sorted(out, key=lambda t: t[1])
 
 
-def mel_long(y, n_mels=64, chunk=1875):
+def mel_long(y, chunk=1875):
     """log-mel of a long signal in 30 s pieces (the plain STFT would need gigabytes for an hour of audio)."""
     C = 4 * audio.HOP
     yp = np.pad(y, (C, C), mode="reflect")
@@ -56,7 +56,7 @@ def mel_long(y, n_mels=64, chunk=1875):
     for i in range(0, n, chunk):
         j = min(n, i + chunk)
         seg = yp[i * audio.HOP:(j + 3) * audio.HOP + C + 1]
-        out.append(audio.log_mel(seg, n_mels)[4:4 + (j - i)])
+        out.append(audio.log_mel(seg)[4:4 + (j - i)])
     m = np.concatenate(out)[:n]
     if len(m) < n:
         m = np.concatenate([m, np.repeat(m[-1:], n - len(m), 0)])
@@ -70,6 +70,12 @@ def activity(lm):
     return act, float(np.median(lvl[act])) if act.any() else float(np.median(lvl))
 
 
+def file_denoise(path, denoise):
+    """a folder holding a file named .asis is used exactly as it is (no stage-1 denoise): background music/effects/room are
+    part of the situation the model should learn, and the stationary-noise subtraction would eat them."""
+    return 0.0 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(path)), ".asis")) else denoise
+
+
 def cleaned(path, denoise):
     y = preprocess.load_any(path)
     if denoise <= 0:
@@ -78,16 +84,16 @@ def cleaned(path, denoise):
     return c, (preprocess.level_stats(y), preprocess.level_stats(c), max(used))
 
 
-def load_file(path, cache, denoise=1.0, n_mels=64):
+def load_file(path, cache, denoise=1.0):
     st = os.stat(path)
-    key = hashlib.md5(f"{path}|{st.st_size}|{denoise}|mel={n_mels}".encode()).hexdigest()
+    key = hashlib.md5(f"{path}|{st.st_size}|{denoise}".encode()).hexdigest()
     cp = os.path.join(cache, key + ".npz")
     if os.path.exists(cp):
         z = np.load(cp)
         return z["mel"], z["act"], float(z["off"]), z["q"]
     y, q = cleaned(path, denoise)
     q = np.array([q[0][0], q[0][1], q[1][0], q[1][1], q[2]] if q else [np.nan] * 5)
-    lm = mel_long(y, n_mels)
+    lm = mel_long(y)
     act, off = activity(lm)
     os.makedirs(cache, exist_ok=True)
     np.savez(cp + ".tmp.npz", mel=lm, act=act, off=np.float64(off), q=q)
@@ -95,9 +101,33 @@ def load_file(path, cache, denoise=1.0, n_mels=64):
     return lm, act, off, q
 
 
+def load_mixed(path, cache, denoise, mfiles, snr_range, efiles=None):
+    """log-mel of (cleaned speech + music), same frames as load_file; music is deterministic per file (speech_music.mix)."""
+    from . import speech_music as sm
+    st = os.stat(path)
+    key = hashlib.md5(f"{path}|{st.st_size}|{denoise}|mix|{snr_range}|{sorted(mfiles)}|{sorted(efiles or [])}".encode()).hexdigest()
+    cp = os.path.join(cache, key + ".npz")
+    if os.path.exists(cp):
+        return np.load(cp)["mel"]
+    y, _ = cleaned(path, denoise)
+    if efiles is not None:
+        mixed = sm.situation(y.astype(np.float32), sm.path_seed(path), mfiles, efiles, snr_range)
+    else:
+        mixed, _ = sm.mix(y.astype(np.float32), sm.path_seed(path), mfiles, snr_range)
+    lm = mel_long(mixed)
+    os.makedirs(cache, exist_ok=True)
+    np.savez(cp + ".tmp.npz", mel=lm); os.replace(cp + ".tmp.npz", cp)
+    return lm
+
+
 class Data:
-    def __init__(self, audio_dir, work, denoise=1.0, n_mels=64, log=print):
-        self.denoise = denoise; self.n_mels = int(n_mels); self.quality = {}
+    def __init__(self, audio_dir, work, denoise=1.0, log=print, music_dirs=None, music_snr=(3.0, 25.0), effect_dirs=None, train_speakers=()):
+        self.denoise = denoise; self.quality = {}
+        self.mixed = None; mfiles = []
+        if music_dirs is not None:
+            from . import speech_music as sm
+            mfiles = sm.music_files(music_dirs); self.mixed = []
+            efiles = sm.music_files(effect_dirs) if effect_dirs is not None else None
         files = list_files(audio_dir)
         if not files:
             raise SystemExit(f"no audio found in {audio_dir}")
@@ -105,21 +135,35 @@ class Data:
         sp = os.path.join(work, "state.json")
         st = json.load(open(sp)) if os.path.exists(sp) else {"held": [], "train": []}
         new = [s for s in spk_all if s not in st["held"] and s not in st["train"]]
+        keep = set(train_speakers)                          # owner's list: these speakers are ALWAYS trained on, never held out
         for s in new:
-            (st["held"] if len(spk_all) >= 4 and _h(s) % 5 == 0 else st["train"]).append(s)
-        if len(spk_all) >= 4 and not st["held"] and new:
-            pick = min(new, key=_h); st["train"].remove(pick); st["held"].append(pick)
+            (st["held"] if len(spk_all) >= 4 and _h(s) % 5 == 0 and s not in keep else st["train"]).append(s)
+        for s in [x for x in st["held"] if x in keep]:      # also frees a speaker an earlier run had held out
+            st["held"].remove(s); st["train"].append(s)
+        cand = [s for s in new if s not in keep]
+        if len(spk_all) >= 4 and not st["held"] and cand:
+            pick = min(cand, key=_h); st["train"].remove(pick); st["held"].append(pick)
         os.makedirs(work, exist_ok=True)
         json.dump(st, open(sp, "w"))
         self.held_spk = [s for s in spk_all if s in st["held"]]
         self.spk = [s for s in spk_all if s in st["train"]]
-        self.files, self.mels, self.offs = [], [], []
+        self.files, self.mels, self.offs, self.spec_means = [], [], [], []
         win = {"train": [], "seen": [], "unseen": []}
         t0 = time.time()
+        self.dn = []
         for fi, (s, p) in enumerate(files):
-            lm, act, off, q = load_file(p, os.path.join(work, "cache"), denoise, self.n_mels)
+            dn = file_denoise(p, denoise); self.dn.append(dn)
+            lm, act, off, q = load_file(p, os.path.join(work, "cache"), dn)
             self.quality.setdefault(s, []).append(q)
             self.files.append((s, p)); self.mels.append(lm); self.offs.append(off)
+            if self.mixed is not None:
+                mm = load_mixed(p, os.path.join(work, "cache"), dn, mfiles, music_snr, efiles)
+                self.mixed.append(mm[:len(lm)] if len(mm) >= len(lm) else np.concatenate([mm, np.repeat(mm[-1:], len(lm) - len(mm), 0)]))
+            # Remove each recording's stable spectral envelope (speaker/timbre fingerprint).
+            # Frame-to-frame pitch movement, energy contour and timing remain available.
+            active = np.asarray(act, bool)
+            spec_mean = np.median(lm[active], axis=0) if active.any() else np.median(lm, axis=0)
+            self.spec_means.append(spec_mean.astype(np.float32))
             ck = np.concatenate([[0], np.cumsum(act)])
             held_blk = lambda b: _h(f"{p}|{b}") % 10 == 0
             for a in range(0, len(lm) - T, STEP):
@@ -146,22 +190,30 @@ class Data:
         self.p = w / w.sum()
 
     def stats(self):
-        fr = np.concatenate([(self.mels[fi][a:a + T] - self.offs[fi]) for fi, a in self.win["train"][::7]])
+        fr = np.concatenate([self.get(fi, a, np.zeros(64, np.float32), np.ones(64, np.float32))
+                             for fi, a in self.win["train"][::7]])
         return fr.mean(0), fr.std(0) + 1e-3
 
     def get(self, fi, a, mean, std, L=T):
-        return ((self.mels[fi][a:a + L] - self.offs[fi]) - mean) / std
+        # Per-recording cepstral/spectral mean normalisation: do not let the codebook
+        # memorise a speaker's stationary vocal-tract coloration as a reusable style.
+        neutral = self.mels[fi][a:a + L] - self.offs[fi] - self.spec_means[fi]
+        return (neutral - mean) / std
+
+    def get_mixed(self, fi, a, mean, std, L=T):
+        """same window with background music added; the clean recording's offsets are used, so only the music differs."""
+        neutral = self.mixed[fi][a:a + L] - self.offs[fi] - self.spec_means[fi]
+        return (neutral - mean) / std
 
 
 def lr_at(step):
     return 1e-3 * min(1.0, (step + 1) / 100)
 
 
-def train(D, work, K, stride, n_mels, minutes, steps, t_start, log=print):
+def train(D, work, K, stride, minutes, steps, t_start, log=print, levels=1, smooth=0.0, unit_stride=1, music_prob=0.0, as_is=False):
     ck = os.path.join(work, "ckpt"); os.makedirs(ck, exist_ok=True)
-    suffix = "" if n_mels == 64 else f"_m{n_mels}"
-    path = os.path.join(ck, f"unitae_s{stride}_k{K}{suffix}.npz")
-    m = UnitAE(n_mels=n_mels, stride=stride, K=K); opt = nn.Adam(m.p); step = 0
+    path = os.path.join(ck, f"unitae_s{stride}_k{K}" + (f"_l{levels}" if levels > 1 else "") + (f"_m{smooth:g}" if smooth else "") + (f"_u{unit_stride}" if unit_stride > 1 else "") + ".npz")
+    m = UnitAE(stride=stride, K=K, levels=levels, smooth=smooth, unit_stride=unit_stride); opt = nn.Adam(m.p); step = 0
     if os.path.exists(path):
         meta = m.load(path, opt); step = meta["step"]
         mean, std = np.array(meta["mean"], np.float32), np.array(meta["std"], np.float32)
@@ -175,11 +227,19 @@ def train(D, work, K, stride, n_mels, minutes, steps, t_start, log=print):
     if step == 0:
         log_f.write("step\trecon_l1\tseconds\n")
     while step < end and (time.time() - t_start) / 60 < minutes:
-        xs = []
-        for s in rng.choice(len(tw), 8, p=D.p):
-            fi, a = tw[s]; a = int(min(a + rng.integers(0, STEP), len(D.mels[fi]) - T)); xs.append(D.get(fi, a, mean, std))
+        xs = []; xin = []; speaker_ids = []
+        picked = rng.choice(len(tw), 8, p=D.p)
+        use_mix = D.mixed is not None and music_prob > 0
+        for s in picked:
+            fi, a = tw[s]; a = int(min(a + rng.integers(0, STEP), len(D.mels[fi]) - T)); clean = D.get(fi, a, mean, std); xs.append(clean)
+            if use_mix and rng.random() < music_prob:
+                xm = D.get_mixed(fi, a, mean, std); xin.append(xm)
+                xs[-1] = xm if as_is else clean       # as_is: situation learning (target = the mixture); else the target is the clean speech
+            else:
+                xin.append(clean)
+            speaker_ids.append(D.spk_of[int(fi)])
         x = np.stack(xs)
-        loss, l1, idx = m.loss(x); loss.backward()
+        loss, l1, idx = m.loss(np.stack(xin), speaker_ids=np.asarray(speaker_ids), speaker_weight=0.2, target=x if use_mix else None); loss.backward()
         opt.step(lr_at(step), clip=1.0); step += 1
         count += np.bincount(idx.ravel(), minlength=K)
         if step % 100 == 0 and step <= 5000:
@@ -196,19 +256,15 @@ def train(D, work, K, stride, n_mels, minutes, steps, t_start, log=print):
 
 def quantize(m, x):
     with nn.no_grad():
-        z = m.encode(x).data
-        E = m.p["E"].data
-        B, Tn, d = z.shape
-        zf = z.reshape(-1, d)
-        idx = ((zf ** 2).sum(1, keepdims=True) - 2 * zf @ E.T + (E ** 2).sum(1)[None]).argmin(1)
-        out = m.decode(nn.Tensor(E[idx].reshape(B, Tn, d))).data
-    return idx.reshape(B, Tn), out
+        idxs, q = m.quantize_np(m.encode(x).data)
+        out = m.decode(nn.Tensor(q)).data
+    return idxs[0], out
 
 
 def evaluate(m, D, mean, std, out, step, seed=0):
-    rng = np.random.default_rng(seed); K = m.cfg["K"]; rep = {"step": step, "K": K, "stride": m.cfg["stride"], "n_mels": m.cfg["n_mels"]}
+    rng = np.random.default_rng(seed); K = m.cfg["K"]; rep = {"step": step, "K": K, "stride": m.cfg["stride"]}
     uses = np.zeros((len(D.spk_names), K))
-    lines = [f"stage-1 report  (step {step}, {K} units, {m.cfg['stride']*16} ms per unit, {m.cfg['n_mels']} mel bins)",
+    lines = [f"stage-1 report  (step {step}, {K} units, {m.cfg['stride']*16} ms per unit)",
              "error = mean |difference| of normalised log-mel, lower is better"]
     for g, label in (("train", "training audio"), ("seen", "held-out audio, voices seen in training"), ("unseen", "held-out audio, UNSEEN voices")):
         W = D.win[g]
@@ -221,9 +277,39 @@ def evaluate(m, D, mean, std, out, step, seed=0):
             idx, rec = quantize(m, x)
             L = min(rec.shape[1], x.shape[1]); err.append(np.abs(rec[:, :L] - x[:, :L]).mean()); base.append(np.abs(x).mean())
             for (fi, _), ids in zip(pick[k:k + 24], idx):
-                uses[D.spk_of[fi]] += np.bincount(ids, minlength=K)
+                base_units = ids[0] if isinstance(ids, (list, tuple)) else ids
+                uses[D.spk_of[fi]] += np.bincount(np.asarray(base_units).reshape(-1), minlength=K)
         rep[g] = dict(error=float(np.mean(err)), no_information_baseline=float(np.mean(base)), windows=int(len(pick)))
         lines.append(f"   {label:46s} {np.mean(err):.3f}   (predicting the average frame: {np.mean(base):.3f})")
+    if D.mixed is not None:
+        lines.append("situation windows (speech + music/effects as input and target; clean-input error in brackets):" if getattr(D, "as_is", False) else "speech over music (input = speech + music, target = the clean speech; clean-input error in brackets):")
+        rep["music"] = {}
+        for g, label in (("seen", "held-out audio, voices seen"), ("unseen", "held-out audio, UNSEEN voices")):
+            W = D.win[g]
+            if len(W) == 0:
+                continue
+            pick = W[rng.choice(len(W), min(120, len(W)), replace=False)]; em, ec = [], []
+            for k in range(0, len(pick), 24):
+                xc = np.stack([D.get(fi, a, mean, std) for fi, a in pick[k:k + 24]]); xm = np.stack([D.get_mixed(fi, a, mean, std) for fi, a in pick[k:k + 24]])
+                tg = xm if getattr(D, "as_is", False) else xc
+                _, rm = quantize(m, xm); _, rc = quantize(m, xc); L = min(rm.shape[1], xc.shape[1])
+                em.append(np.abs(rm[:, :L] - tg[:, :L]).mean()); ec.append(np.abs(rc[:, :L] - xc[:, :L]).mean())
+            rep["music"][g] = dict(error_with_music=float(np.mean(em)), error_clean_input=float(np.mean(ec)))
+            lines.append(f"   {label:46s} {np.mean(em):.3f}   ({np.mean(ec):.3f})")
+    lines.append("error per speaker / situation (training + held-out windows; 'as is' = used without denoise, e.g. with music):")
+    rep["per_speaker"] = {}
+    allw = np.concatenate([D.win["train"], D.win["seen"], D.win["unseen"]])
+    for si, sn in enumerate(D.spk_names):
+        W = allw[D.spk_of[allw[:, 0]] == si] if len(allw) else allw
+        if len(W) == 0:
+            continue
+        pick = W[rng.choice(len(W), min(48, len(W)), replace=False)]; e = []
+        for k in range(0, len(pick), 24):
+            x = np.stack([D.get(fi, a, mean, std) for fi, a in pick[k:k + 24]]); _, rec = quantize(m, x); L = min(rec.shape[1], x.shape[1])
+            e.append(np.abs(rec[:, :L] - x[:, :L]).mean())
+        asis = any(D.dn[i] == 0 and D.files[i][0] == sn and D.denoise > 0 for i in range(len(D.files)))
+        rep["per_speaker"][sn] = dict(error=float(np.mean(e)), windows=int(len(W)), as_is=bool(asis), held_out=sn in D.held_spk)
+        lines.append(f"   {sn:12s} {np.mean(e):.3f}  ({len(W)} windows){'  as is' if asis else ''}{'  [unseen voice]' if sn in D.held_spk else ''}")
     tot = uses.sum(0); p = tot / max(tot.sum(), 1); nz = p > 0
     perp = float(np.exp(-(p[nz] * np.log(p[nz])).sum())); rep["units_used"] = int(nz.sum()); rep["perplexity"] = perp
     lines.append(f"units used {int(nz.sum())} of {K}, effective number {perp:.0f}")
@@ -248,69 +334,27 @@ def evaluate(m, D, mean, std, out, step, seed=0):
     return rep
 
 
-def samples(m, D, mean, std, out, n=3, max_seconds=10.0):
+def samples(m, D, mean, std, out, n=3, L=250):
     sd = os.path.join(out, "samples"); os.makedirs(sd, exist_ok=True)
-    rng = np.random.default_rng(1); done = 0; metrics = []
+    rng = np.random.default_rng(1); done = 0
     for g in ("unseen", "seen"):
         W = D.win[g]
         for s in (rng.permutation(len(W)) if len(W) else []):
             if done >= n:
-                break
+                return
             fi, a = W[s]
-            L = min(int(max_seconds * audio.SR / audio.HOP), len(D.mels[fi]) - a - 1)
-            if L < 250:
+            if a + L > len(D.mels[fi]):
                 continue
             x = D.get(fi, a, mean, std, L)[None]
             idx, rec = quantize(m, x)
-            start_sample, end_sample = a * audio.HOP, (a + L - 1) * audio.HOP
-            raw = preprocess.load_any(D.files[fi][1])[start_sample:end_sample]
-            heard = cleaned(D.files[fi][1], D.denoise)[0][start_sample:end_sample]
+            raw = preprocess.load_any(D.files[fi][1])[a * audio.HOP:(a + L - 1) * audio.HOP]
+            heard = cleaned(D.files[fi][1], D.dn[fi])[0][a * audio.HOP:(a + L - 1) * audio.HOP]
             tag = f"{g}_{D.files[fi][0]}_{done+1}"
-            target_mel = D.mels[fi][a:a + L]
-            predicted_mel = rec[0] * std + mean + D.offs[fi]
-            input_vocoder = audio.fgla(audio.mel_to_mag(target_mel), None, 100)
-            wav = audio.fgla(audio.mel_to_mag(predicted_mel), None, 100)
-            for nm, w in (("1_original", raw), ("2_cleaned_input", heard),
-                          ("3_cleaned_input_vocoder_reference", input_vocoder),
-                          ("4_repeated_by_model", wav)):
-                z, _ = master.master(w, -18.0, -1.0)
-                audio.wavfile.write(os.path.join(sd, f"{tag}_{nm}.wav"), audio.SR, (z * 32767).astype(np.int16))
-
-            # Compare both rendered outputs against the same cleaned-input target.
-            # The reference score estimates vocoder distortion; the model score includes
-            # both vocoder distortion and acoustic-model reconstruction error.
-            ref_mel = audio.log_mel(input_vocoder, D.n_mels)
-            out_mel = audio.log_mel(wav, D.n_mels)
-            nr = min(len(target_mel), len(ref_mel))
-            no = min(len(target_mel), len(out_mel))
-            na = min(rec.shape[1], x.shape[1])
-            metrics.append({
-                "sample": tag,
-                "group": g,
-                "source_group": str(D.files[fi][0]),
-                "duration_seconds": round((L - 1) * audio.HOP / audio.SR, 3),
-                "acoustic_model_l1_normalized_logmel": float(np.abs(rec[0, :na] - x[0, :na]).mean()),
-                "vocoder_reference_l1_logmel": float(np.abs(ref_mel[:nr] - target_mel[:nr]).mean()),
-                "model_output_l1_logmel": float(np.abs(out_mel[:no] - target_mel[:no]).mean()),
-                "model_added_error_over_vocoder": float(np.abs(out_mel[:no] - target_mel[:no]).mean() - np.abs(ref_mel[:nr] - target_mel[:nr]).mean())
-            })
+            neutral_mel = audio.smooth_log_mel(rec[0] * std + mean, sigma=0.55)
+            wav = audio.fgla(audio.mel_to_mag(neutral_mel), None, 200)
+            for nm, w in (("1_original", raw), ("2_cleaned_input", heard), ("3_repeated_by_model", wav)):
+                z, _ = master.master(w, -18.0, -1.0); audio.wavfile.write(os.path.join(sd, f"{tag}_{nm}.wav"), audio.SR, (z * 32767).astype(np.int16))
             done += 1
-    result = {
-        "metric_note": "Lower is better. Vocoder reference measures rendering error alone; model output includes acoustic reconstruction plus vocoder error. These are diagnostic comparisons, not perceptual MOS scores.",
-        "samples": metrics,
-        "summary": {}
-    }
-    for group in ("unseen", "seen"):
-        rows = [r for r in metrics if r["group"] == group]
-        if rows:
-            result["summary"][group] = {
-                key: float(np.mean([r[key] for r in rows]))
-                for key in ("acoustic_model_l1_normalized_logmel", "vocoder_reference_l1_logmel",
-                            "model_output_l1_logmel", "model_added_error_over_vocoder")
-            }
-    with open(os.path.join(out, "sample_metrics.json"), "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2)
-    return result
 
 
 def main(argv=None):
@@ -318,42 +362,23 @@ def main(argv=None):
     ap.add_argument("--audio", nargs="+", default=["data/audio"], help="one or more audio folders"); ap.add_argument("--work", default="work"); ap.add_argument("--out", default="out")
     ap.add_argument("--minutes", type=float, default=300); ap.add_argument("--steps", type=int, default=0)
     ap.add_argument("--K", type=int, default=96); ap.add_argument("--stride", type=int, default=1)
-    ap.add_argument("--n-mels", type=int, choices=(64, 128, 256), default=64, help="acoustic representation resolution; each resolution has a separate checkpoint")
+    ap.add_argument("--levels", type=int, default=1); ap.add_argument("--smooth", type=float, default=0.02); ap.add_argument("--unit-stride", type=int, default=4)
     ap.add_argument("--samples", type=int, default=3); ap.add_argument("--denoise", type=float, default=1.0); ap.add_argument("--no-train", action="store_true")
+    ap.add_argument("--music-dir", nargs="*", default=None, help="folders with music clips; with --music-prob > 0 the input carries music, the target stays clean speech")
+    ap.add_argument("--situation-prob", type=float, default=0.0, help="learn situations AS THEY ARE: this share of the windows gets music + sound effects added and the model must reproduce the whole mixture (input = target)")
+    ap.add_argument("--effect-dir", nargs="*", default=None)
+    ap.add_argument("--train-speakers", nargs="*", default=[], help="speaker folders that are always trained on and never held out as the unseen-voice test")
+    ap.add_argument("--music-prob", type=float, default=0.0); ap.add_argument("--music-snr", nargs=2, type=float, default=[3.0, 25.0])
     a = ap.parse_args(argv)
     t_start = time.time()
-    D = Data(a.audio, a.work, a.denoise, a.n_mels)
-    data_ready = time.time()
+    prob = a.situation_prob if a.situation_prob > 0 else a.music_prob; as_is = a.situation_prob > 0
+    D = Data(a.audio, a.work, a.denoise, music_dirs=((a.music_dir if a.music_dir is not None else ["data/handler/music"]) if prob > 0 else None), music_snr=tuple(a.music_snr),
+             effect_dirs=((a.effect_dir if a.effect_dir is not None else ["data/handler/effects"]) if as_is else None), train_speakers=a.train_speakers); D.as_is = as_is
     if a.no_train:
         a.minutes = 0
-    m, mean, std, step = train(D, a.work, a.K, a.stride, a.n_mels, a.minutes, a.steps, t_start)
-    train_done = time.time()
-    os.makedirs(a.out, exist_ok=True)
+    m, mean, std, step = train(D, a.work, a.K, a.stride, a.minutes, a.steps, t_start, levels=a.levels, smooth=a.smooth, unit_stride=a.unit_stride, music_prob=prob, as_is=as_is)
     evaluate(m, D, mean, std, a.out, step)
-    sample_report = samples(m, D, mean, std, a.out, a.samples)
-    if sample_report["samples"]:
-        with open(os.path.join(a.out, "report.txt"), "a", encoding="utf-8") as f:
-            f.write("\\nSample-level waveform diagnostics (lower is better; not perceptual MOS):\\n")
-            for group, vals in sample_report["summary"].items():
-                f.write(f"   {group}: vocoder reference {vals['vocoder_reference_l1_logmel']:.3f}; "
-                        f"model output {vals['model_output_l1_logmel']:.3f}; "
-                        f"additional model error {vals['model_added_error_over_vocoder']:+.3f}\\n")
-    evaluation_done = time.time()
-    timing = {
-        "requested_wall_budget_minutes": float(a.minutes),
-        "dataset_preparation_seconds": round(data_ready - t_start, 3),
-        "optimization_and_checkpoint_seconds": round(train_done - data_ready, 3),
-        "evaluation_and_sample_seconds": round(evaluation_done - train_done, 3),
-        "total_stage1_process_seconds": round(evaluation_done - t_start, 3),
-        "total_stage1_process_mm_ss": f"{int((evaluation_done-t_start)//60):02d}:{int((evaluation_done-t_start)%60):02d}",
-        "training_steps": int(step),
-        "n_mels": int(a.n_mels),
-        "training_windows": int(len(D.win["train"])),
-        "seen_validation_windows": int(len(D.win["seen"])),
-        "unseen_validation_windows": int(len(D.win["unseen"])),
-    }
-    with open(os.path.join(a.out, "run_timing.json"), "w", encoding="utf-8") as f:
-        json.dump(timing, f, indent=2)
+    samples(m, D, mean, std, a.out, a.samples)
     if os.path.exists(os.path.join(a.work, "train_log.tsv")):
         import shutil; shutil.copy(os.path.join(a.work, "train_log.tsv"), os.path.join(a.out, "train_log.tsv"))
     print("done; results in", a.out)

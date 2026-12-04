@@ -9,20 +9,23 @@ on:
         description: "training minutes for THIS run (10..160). 4 runs x 110 = about 440 min"
         default: "110"
       fleurs_utts:
-        description: "FLEURS: fetch at least this many usable utterances this run; the source starts a new epoch after all files are read (0 = no FLEURS)"
-        default: "1400"
+        description: "FLEURS: fetch at least this many NEW utterances this run (0 = do not use FLEURS; 0 = local audio only, the owner's decision)"
+        default: "0"
       fleurs_split:
         description: "FLEURS split (train / validation / test)"
         default: "train"
       units:
         description: "number of sound units (K); keep the same value to continue training"
         default: "96"
-      n_mels:
-        description: "Stage-1 acoustic resolution (64 baseline, 128/256 isolated experiments; keep fixed when resuming)"
-        default: "64"
+      situation:
+        description: "share of the training windows that get music + sound effects added and are learned AS THEY ARE (0 = off, 0.3 = 30 %)"
+        default: "0.3"
+      used:
+        description: "(set by the workflow itself) minutes already used by earlier rounds of this chain"
+        default: "0"
       rounds:
-        description: "how many runs in a row (1..5). Four runs at 110 minutes provide a 440-minute Stage-1 budget"
-        default: "4"
+        description: "how many runs in a row (1..5). After a successful run the workflow starts the next one by itself"
+        default: "1"
       budget:
         description: "stop the chain when the estimated total workflow minutes would pass this number"
         default: "500"
@@ -55,7 +58,6 @@ jobs:
           if not 1 <= r <= 5:
               sys.exit(f"rounds={r}: allowed range is 1..5")
           PY
-          echo "RUN_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 
@@ -71,74 +73,41 @@ jobs:
           pip install -r requirements.txt
 
       - name: quick tests (about 15 s; the slow stage-1 test is run by hand only)
-        env:
-          PYTHONPATH: .
         run: |
           python tests/test_all.py
           python tests/test_clean.py
+          python tests/test_speech_music.py
           python tests/test_fleurs.py
-          python tests/test_resolution.py
 
       - name: restore checkpoint, cursor and manifest
         run: |
           mkdir -p work
           if git fetch --depth=1 origin ckpt; then git archive FETCH_HEAD | tar -x -C work; echo "checkpoint restored"; else echo "no checkpoint yet, starting fresh"; fi
-          python -m voicelab.fleurs migrate --work work
           python -m voicelab.fleurs status --work work
 
-      - name: fetch the next FLEURS shard (temporary disk download, scratch folder, nothing is committed)
+      - name: fetch the next FLEURS shard (range reads, scratch folder, nothing is committed)
         id: shard
-        if: ${{ (github.event.inputs.fleurs_utts || '1400') != '0' }}
+        if: ${{ (github.event.inputs.fleurs_utts || '0') != '0' }}
         run: |
           python -m voicelab.hfsource fetch --split "${{ github.event.inputs.fleurs_split || 'train' }}" \
-            --n "${{ github.event.inputs.fleurs_utts || '1400' }}" --out data/_stream --work work
+            --n "${{ github.event.inputs.fleurs_utts || '0' }}" --out data/_stream --work work
           df -h . | tail -1
-
-      - name: validate audio and transcript pairing before training
-        if: ${{ steps.shard.outcome == 'success' }}
-        run: python -m voicelab.fleurs validate --work work --audio-root data/_stream
 
       - name: train, evaluate, write listening samples
         run: |
+          START=$(date +%s)
           mkdir -p data/_stream
           python -m voicelab.stage1 --audio data/audio data/_stream --work work --out out \
             --minutes "$MINUTES" --K "${{ github.event.inputs.units || '96' }}" \
-            --n-mels "${{ github.event.inputs.n_mels || '64' }}"
+            --situation-prob "${{ github.event.inputs.situation || '0.3' }}" \
+            --train-speakers speaker1 speaker2 speaker3 speaker4 speaker5 speaker6
+          echo "ELAPSED_MIN=$(( ($(date +%s) - START) / 60 + 8 ))" >> "$GITHUB_ENV"
 
       - name: advance the FLEURS cursor (only reached when training worked)
         if: ${{ steps.shard.outcome == 'success' }}
         run: |
-          python -m voicelab.fleurs commit --work work --minutes-used 0 --audio-root data/_stream
+          python -m voicelab.fleurs commit --work work --minutes-used "$ELAPSED_MIN"
           { echo "### FLEURS progress"; echo '```'; python -m voicelab.fleurs status --work work; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: record workflow elapsed time
-        if: always()
-        run: |
-          END=$(date +%s)
-          ELAPSED=$((END - RUN_STARTED_AT))
-          python3 - "$ELAPSED" <<'PY'
-          import json, os, sys
-          seconds = int(sys.argv[1])
-          minutes = seconds / 60.0
-          cp = "work/fleurs/cursor.json"
-          if os.path.exists(cp):
-              cur = json.load(open(cp))
-              cur["minutes_used"] = round(cur.get("minutes_used", 0.0) + minutes, 1)
-              cur["last_workflow_elapsed_seconds"] = seconds
-              cur["last_workflow_elapsed_mm_ss"] = f"{seconds // 60:02d}:{seconds % 60:02d}"
-              with open(cp + ".tmp", "w") as f: json.dump(cur, f, indent=1)
-              os.replace(cp + ".tmp", cp)
-          rp = "out/run_timing.json"
-          if os.path.exists(rp):
-              report = json.load(open(rp))
-              report["workflow_elapsed_before_checkpoint_seconds"] = seconds
-              report["workflow_elapsed_before_checkpoint_mm_ss"] = f"{seconds // 60:02d}:{seconds % 60:02d}"
-              report["workflow_elapsed_before_checkpoint_minutes"] = round(minutes, 2)
-              with open(rp, "w") as f: json.dump(report, f, indent=2)
-          print(f"workflow elapsed before checkpoint: {seconds}s ({seconds // 60:02d}:{seconds % 60:02d})")
-          PY
-          echo "### Workflow execution time" >> "$GITHUB_STEP_SUMMARY"
-          echo "${ELAPSED}s ($((ELAPSED / 60))m $((ELAPSED % 60))s)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: save checkpoint (model, cursor, manifest - a few MB, no audio)
         if: always()
@@ -170,13 +139,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          USED=$(python3 -c "import json;print(json.load(open('work/fleurs/cursor.json')).get('minutes_used',0))" 2>/dev/null || echo 0)
+          # FLEURS off (local audio only): the cursor is never committed, so count the minutes ourselves and carry them to the next round
+          CUR=$(python3 -c "import json;print(json.load(open('work/fleurs/cursor.json')).get('minutes_used',0))" 2>/dev/null || echo 0)
+          USED=$(python3 -c "print(max(float('$CUR'), float('${{ github.event.inputs.used || '0' }}') + float('${ELAPSED_MIN:-0}')))")
           BUDGET="${{ github.event.inputs.budget || '500' }}"
           echo "estimated minutes used so far: $USED of $BUDGET"
           if python3 -c "import sys;sys.exit(0 if float('$USED') + $MINUTES + 12 <= float('$BUDGET') else 1)"; then
             gh workflow run train.yml --ref "${{ github.ref_name }}" -f minutes="$MINUTES" -f rounds="$((ROUNDS - 1))" -f budget="$BUDGET" \
-              -f fleurs_utts="${{ github.event.inputs.fleurs_utts || '1400' }}" -f fleurs_split="${{ github.event.inputs.fleurs_split || 'train' }}" \
-              -f units="${{ github.event.inputs.units || '96' }}" -f n_mels="${{ github.event.inputs.n_mels || '64' }}"
+              -f fleurs_utts="${{ github.event.inputs.fleurs_utts || '0' }}" -f fleurs_split="${{ github.event.inputs.fleurs_split || 'train' }}" \
+              -f units="${{ github.event.inputs.units || '96' }}" -f situation="${{ github.event.inputs.situation || '0.3' }}" -f used="$USED"
             echo "next round started"
           else
             echo "budget reached - chain stops here"

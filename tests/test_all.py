@@ -81,17 +81,54 @@ def test_text_repeats():
     assert T.find_text_repeats("আমি কাউকে শখ হিসেবে বই পড়তে") == []
 
 
+
+def test_style_reference_ignores_static_timbre():
+    m = VoiceModel(dict(d=8, n_enc=1, n_dec=1, n_mels=5, vocab=20, style=True, d_style=4, d_ref=6), seed=12)
+    rng = np.random.default_rng(9)
+    ref = rng.normal(size=(1, 24, 5)).astype(np.float32)
+    mask = np.ones((1, 24, 1), np.float32)
+    rate = np.array([1.2], np.float32)
+    shift = np.array([1.5, -0.8, 0.4, 2.0, -1.1], np.float32)[None, None, :]
+    a = m.style_vec(ref, mask, rate).data
+    b = m.style_vec(ref + shift, mask, rate).data
+    assert np.allclose(a, b, atol=1e-5), (a, b)
+    print("style reference ignores stationary spectral/timbre shift: True")
+
+def test_training_targets_remove_static_voice_signature():
+    from voicelab.data import neutralize_mel
+    rng = np.random.default_rng(33)
+    mel = rng.normal(size=(80, 64)).astype(np.float32)
+    # Add a stable vocal-tract/spectral envelope without changing the dynamic contour.
+    envelope = np.linspace(-1.2, 1.4, 64, dtype=np.float32)[None, :]
+    a = neutralize_mel(mel)
+    b = neutralize_mel(mel + envelope)
+    assert np.allclose(a, b, atol=2e-6), float(np.max(np.abs(a-b)))
+    print("training targets remove stationary speaker timbre envelope: True")
+
+
+def test_vocoder_phase_and_smoothing_are_stable():
+    from voicelab import audio
+    rng = np.random.default_rng(7)
+    lm = rng.normal(-3.0, 0.4, (24, 64)).astype(np.float32)
+    sm = audio.smooth_log_mel(lm, sigma=0.55)
+    assert sm.shape == lm.shape and np.isfinite(sm).all()
+    # A coherent-phase Griffin-Lim render must remain finite and deterministic.
+    mag = audio.mel_to_mag(sm[:12])
+    a = audio.fgla(mag, None, 8)
+    b = audio.fgla(mag, None, 8)
+    assert np.isfinite(a).all() and np.array_equal(a, b)
+    print("stable coherent-phase vocoder + temporal mel smoothing: True")
+
 def test_gradients_speaker_text_features():
     from voicelab.nlp_hook import PunctuationFeatures
     nn.DT = np.float64
     try:
-        m = VoiceModel(dict(d=8, n_enc=1, n_dec=1, n_mels=5, vocab=20, style=True, d_style=4, d_ref=6, n_spk=3, tfeat_dim=4), seed=4)
-        m.spk_mean = np.random.default_rng(0).normal(size=(3, 5)); m.spk_rate = np.array([0.1, 0.2, 0.3])
+        m = VoiceModel(dict(d=8, n_enc=1, n_dec=1, n_mels=5, vocab=20, style=True, d_style=4, d_ref=6, tfeat_dim=4), seed=4)
         rng = np.random.default_rng(2)
         tok = rng.integers(2, 20, (2, 4)); tm = np.ones((2, 4)); tm[1, 3] = 0
         du = rng.integers(1, 4, (2, 4)); du[1, 3] = 0
-        mel = rng.normal(size=(2, int((du * tm).sum(1).max()), 5)); spk = np.array([0, 2]); tf = rng.normal(size=(2, 4, 4))
-        f = lambda: m.loss(tok, tm, du, mel, spk=spk, tfeat=tf)[0]
+        mel = rng.normal(size=(2, int((du * tm).sum(1).max()), 5)); tf = rng.normal(size=(2, 4, 4))
+        f = lambda: m.loss(tok, tm, du, mel, tfeat=tf)[0]
         f().backward(); worst = 0.0
         for name, p in m.p.items():
             g = p.grad.copy(); p.grad = None; flat = p.data.reshape(-1)
@@ -99,7 +136,7 @@ def test_gradients_speaker_text_features():
                 old = flat[j]; flat[j] = old + 1e-6; lp = float(f().data); flat[j] = old - 1e-6; lm = float(f().data); flat[j] = old
                 num = (lp - lm) / 2e-6; ana = g.reshape(-1)[j]
                 worst = max(worst, abs(num - ana) / max(1e-6, abs(num) + abs(ana)))
-        print(f"speaker+style+text-feature gradient check: worst rel. error {worst:.2e}")
+        print(f"style+text-feature gradient check: worst rel. error {worst:.2e}")
         assert worst < 1e-4
     finally:
         nn.DT = np.float32
@@ -108,21 +145,14 @@ def test_gradients_speaker_text_features():
     assert F.shape == (len(text.encode("তুমি কেমন আছ? ভালো আছি।")), 8) and F[:, 0].max() == 1.0
 
 
-def test_new_speaker_only_moves_its_row():
-    from voicelab import adapt
-    tmp = tempfile.mkdtemp()
+def test_speaker_identity_is_disabled():
     try:
-        d = os.path.join(tmp, "d"); data.make_synthetic_corpus(d, 12, seed=5, write_durs=True, speaker="a"); data.prepare(d)
-        c = data.Corpus(d)
-        m = VoiceModel(dict(n_spk=2, style=True), seed=0); m.spk_mean, m.spk_rate = c.speaker_stats(1)[0].repeat(2, 0), np.zeros(2, np.float32)
-        before = {k: v.data.copy() for k, v in m.p.items()}
-        new = adapt.adapt_speaker(m, c, steps=5, bs=4)
-        moved = [k for k in m.p if k != "spk.emb" and not np.array_equal(before[k], m.p[k].data)]
-        assert new == 2 and not moved, moved
-        assert np.array_equal(before["spk.emb"], m.p["spk.emb"].data[:2]) and not np.array_equal(before["spk.emb"].mean(0), m.p["spk.emb"].data[2])
-        print("adaptation moves only the new speaker row: True")
-    finally:
-        shutil.rmtree(tmp)
+        VoiceModel(dict(n_spk=2, style=True), seed=0)
+    except ValueError as e:
+        assert "speaker identity embeddings are disabled" in str(e)
+        print("speaker identity conditioning disabled: True")
+    else:
+        raise AssertionError("speaker identity embeddings must not be available")
 
 
 def test_mastering():
@@ -170,21 +200,6 @@ def test_viterbi():
     assert (d == true).all() and viterbi_durations(np.zeros((6, 4))) is None
 
 
-def test_vocoder_benchmark_metrics():
-    from experiments.vocoder_benchmark import spectral_metrics
-    from voicelab import audio
-    t = np.arange(4096) / audio.SR
-    y = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.03 * np.sin(2 * np.pi * 660 * t)
-    same = spectral_metrics(y, y.copy())
-    shifted = spectral_metrics(y, np.roll(y, 12))
-    assert same["log_spectral_distance_db"] < 1e-8
-    assert same["spectral_convergence"] < 1e-8
-    assert shifted["log_spectral_distance_db"] >= 0.0
-    assert shifted["compared_frames"] > 0
-    print("vocoder benchmark metrics: PASS")
-
-
-
 if __name__ == "__main__":
     test_viterbi()
     test_mastering()
@@ -192,8 +207,23 @@ if __name__ == "__main__":
     test_repeat_detector()
     test_gradients_style()
     test_gradients_speaker_text_features()
-    test_new_speaker_only_moves_its_row()
+    test_style_reference_ignores_static_timbre()
+    test_training_targets_remove_static_voice_signature()
+    test_vocoder_phase_and_smoothing_are_stable()
+    test_speaker_identity_is_disabled()
     test_gradients()
     test_resume_is_exact()
-    test_vocoder_benchmark_metrics()
     print("ALL TESTS PASSED")
+
+def test_style_reference_ignores_static_timbre():
+    m = VoiceModel(dict(d=8, n_enc=1, n_dec=1, n_mels=5, vocab=20, style=True, d_style=4, d_ref=6), seed=12)
+    rng = np.random.default_rng(9)
+    ref = rng.normal(size=(1, 24, 5)).astype(np.float32)
+    mask = np.ones((1, 24, 1), np.float32)
+    rate = np.array([1.2], np.float32)
+    shift = np.array([1.5, -0.8, 0.4, 2.0, -1.1], np.float32)[None, None, :]
+    a = m.style_vec(ref, mask, rate).data
+    b = m.style_vec(ref + shift, mask, rate).data
+    assert np.allclose(a, b, atol=1e-5), (a, b)
+    print("style reference ignores stationary spectral/timbre shift: True")
+

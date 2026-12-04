@@ -71,7 +71,7 @@ def clean(y, strength=1.0):
     return normalise(denoise(highpass(y), strength))
 
 
-def dereverb(y, rt60=0.6, strength=1.0, gmin=0.15, delay_ms=64):
+def dereverb(y, rt60=0.6, strength=1.0, gmin=0.15, delay_ms=64, fsmooth=1):
     """Late-reverberation suppression (exponential decay model, spectral subtraction): the power that the room tail of the frames
     delay_ms earlier is expected to add is removed from every frame; direct sound and early reflections stay. Partial by design:
     gain never drops below gmin, strength 0 = off."""
@@ -83,6 +83,8 @@ def dereverb(y, rt60=0.6, strength=1.0, gmin=0.15, delay_ms=64):
     late = np.zeros_like(P); late[D:] = decay * Ps[:-D]
     G2 = np.maximum(1 - strength * late / (P + 1e-12), gmin ** 2)
     G = uniform_filter1d(np.sqrt(G2), 3, axis=0)
+    if fsmooth > 1:
+        G = uniform_filter1d(G, fsmooth, axis=1)           # smoother gain over frequency: fewer watery artifacts
     return audio.istft(S * G, len(y))
 
 

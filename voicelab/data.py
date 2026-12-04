@@ -111,23 +111,47 @@ def rough_align(ids, mel):
     return [a] + d.tolist() + [F - b]
 
 
+def neutralize_mel(mel):
+    """Remove a recording's stationary per-frequency envelope, retaining dynamic style.
+
+    The removed envelope carries much of the speaker-specific vocal-tract/timbre
+    signature. Frame-to-frame pitch, energy, articulation and timing remain.
+    """
+    x = np.asarray(mel, np.float32)
+    if x.ndim != 2 or len(x) < 2:
+        return x.copy()
+    level = x.mean(1)
+    lo, hi = np.percentile(level, [10, 95])
+    active = level > lo + 0.25 * (hi - lo)
+    if active.sum() < max(2, int(0.05 * len(x))):
+        active = np.ones(len(x), dtype=bool)
+    envelope = np.median(x[active], axis=0, keepdims=True)
+    return (x - envelope).astype(np.float32)
+
+
 def prepare(data_dir):
     mdir = os.path.join(data_dir, "mels")
     os.makedirs(mdir, exist_ok=True)
     rows = [json.loads(l) for l in open(os.path.join(data_dir, "manifest.jsonl"), encoding="utf-8")]
     sp = os.path.join(data_dir, "stats.npz")
-    allm = []
     for r in rows:
         mp = os.path.join(mdir, r["id"] + ".npy")
-        if os.path.exists(mp):
-            continue
-        m = audio.log_mel(audio.read_wav(r["wav"]))
-        np.save(mp, m.astype(np.float32))
-        allm.append(m)
-    if not os.path.exists(sp):                       # frozen once created
-        mm = allm if allm else [np.load(os.path.join(mdir, r["id"] + ".npy")) for r in rows]
+        if not os.path.exists(mp):
+            m = audio.log_mel(audio.read_wav(r["wav"]))
+            np.save(mp, m.astype(np.float32))
+    version = 2
+    rebuild_stats = True
+    if os.path.exists(sp):
+        try:
+            with np.load(sp) as old:
+                rebuild_stats = int(old.get("normalization_version", 0)) != version
+        except Exception:
+            rebuild_stats = True
+    if rebuild_stats:
+        mm = [neutralize_mel(np.load(os.path.join(mdir, r["id"] + ".npy"))) for r in rows]
         cat = np.concatenate(mm)
-        np.savez(sp, mean=cat.mean(0), std=cat.std(0) + 1e-3)
+        np.savez(sp, mean=cat.mean(0), std=cat.std(0) + 1e-3,
+                 normalization_version=np.array(version, dtype=np.int32))
     return len(rows)
 
 
@@ -159,6 +183,7 @@ class Corpus:
             if who not in self.spk_names:
                 self.spk_names.append(who)
             self.spk.append(self.spk_names.index(who))
+            m = neutralize_mel(m)
             self.items.append((np.array(tok), np.array(durs), (m - self.mean) / self.std))
         json.dump(self.spk_names, open(sp_path, "w", encoding="utf-8"), ensure_ascii=False)
 

@@ -52,6 +52,7 @@ def run(argv=None):
     ap=argparse.ArgumentParser(); sub=ap.add_subparsers(dest="cmd",required=True)
     x=sub.add_parser("extract"); x.add_argument("src"); x.add_argument("dst")
     t=sub.add_parser("train"); t.add_argument("--data",default="data/handler"); t.add_argument("--work",default="work"); t.add_argument("--minutes",type=float,default=60); t.add_argument("--target",default="classifier"); t.add_argument("--seed",type=int,default=0)
+    sp=sub.add_parser("separate"); sp.add_argument("src"); sp.add_argument("out"); sp.add_argument("--work",default="work")
     a=sub.add_parser("analyze"); a.add_argument("path"); a.add_argument("--out",default="out/handler")
     e=sub.add_parser("edit"); e.add_argument("path"); e.add_argument("--out",required=True); e.add_argument("--edl"); e.add_argument("--policy",choices=["trim","keep","drop"],default="trim"); e.add_argument("--residual-max",type=float,default=.35)
     v=sub.add_parser("extract-voice"); v.add_argument("src"); v.add_argument("out"); v.add_argument("--refine-phase",type=int,default=0)
@@ -59,6 +60,18 @@ def run(argv=None):
     ev=sub.add_parser("eval"); ev.add_argument("--work",default="work"); ev.add_argument("--out",default="out/handler")
     z=ap.parse_args(argv); result={}
     if z.cmd=="extract": result={"converted":extract(z.src,z.dst)}
+    elif z.cmd=="train" and z.target=="separator":
+        from .separator import train_separator
+        result=train_separator(z.data,z.work,z.minutes,z.seed)
+    elif z.cmd=="separate":
+        from .separator import MaskSeparator
+        cp=os.path.join(z.work,"handler","ckpt","separator.npz")
+        if not os.path.exists(cp): raise SystemExit("no trained separator at "+cp+": run  python -m voicelab.handler train --target separator  first")
+        m=MaskSeparator(); m.load(cp); done=[]
+        for p in files(z.src):
+            mid,side=load_pair(p); sp,rest=m.separate(mid,side); base=os.path.join(z.out,os.path.splitext(os.path.basename(p))[0])
+            save_flac(base+".speech.flac",sp); save_flac(base+".rest.flac",rest); done.append(base)
+        result={"separated":len(done),"out":z.out}
     elif z.cmd=="train":
         os.makedirs(os.path.join(z.work,"handler","ckpt"),exist_ok=True)
         root=os.path.join(z.work,"handler"); cp=os.path.join(root,"ckpt","classifier.npz")
