@@ -37,6 +37,6 @@ print(f"mel distance between the two outputs: {np.abs(la[:n]-lb[:n]).mean():.3f}
 re = audio.log_mel(wa)
 true = audio.log_mel(audio.read_wav(rows[0]["wav"]))
 n = min(len(re), len(true), len(la))
-print(f"re-analysed Griffin-Lim audio vs predicted mel: {np.abs(re[:n]-la[:n]).mean():.3f}; vs TRUE recording mel: {np.abs(re[:n]-true[:n]).mean():.3f}")
+print(f"re-analysed rendered audio vs predicted mel: {np.abs(re[:n]-la[:n]).mean():.3f}; vs TRUE recording mel: {np.abs(re[:n]-true[:n]).mean():.3f}")
 audio.write_wav("/home/claude/run/gen_A.wav", wa); audio.write_wav("/home/claude/run/gen_B.wav", wb)
 audio.write_wav("/home/claude/run/true_A.wav", audio.read_wav(rows[0]["wav"]))

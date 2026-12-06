@@ -80,3 +80,72 @@ Held-out speakers chosen by the frozen hash rule: speaker4 and speaker5 (so spea
 - Measured in this sandbox only: 586 steps (3.8 min, batch 8), 16 validation mixtures, 11 with speech: SI-SDR improvement speech+music +2.0 dB (4 mixtures), effect before speech +5.8 dB (1 mixture), speech+noise -5.5 dB (3 mixtures, already 23 dB clean), clean speech 44 dB after (cap 50). This is a start, NOT the handoff target (+8 dB at 0 dB SNR); it needs the long GitHub run. SI-SDR is capped at 50 dB so an already-clean mixture cannot dominate the average.
 - The held-out split of stage 1 is frozen by path hash on first use; with 6 speakers it picked speaker4 and speaker5.
 - All six speakers trained (`--train-speakers`): 19,180 training windows (15,120 before), no held-out speakers. 1.5-minute check run on real data with situation mixing: train error 0.362, seen-voice held-out 0.346; per speaker 0.392 / 0.395 / 0.364 / 0.351 / 0.288 (speaker5, music) / 0.254 (speaker6, music); speaker leak 26.2 %. A short run, not a quality result.
+
+## Pre-text acoustic memory and unit-duration correction
+
+- Added `unit_analysis.py`: stores shared acoustic-unit prototypes, a token-to-token
+  cosine-similarity matrix, per-training-speaker unit distributions, and per-speaker
+  transition matrices. Held-out speakers are not read into these matrices.
+- Added `unit_memory.py`: a compact NumPy neural next-unit predictor trained on local
+  sequences extracted only from training-speaker windows. It is separate from text/TTS
+  and does not claim that its sampled token streams are intelligible speech.
+- Stage 1 now trains/saves the neural unit memory and emits autonomous neural-unit
+  samples alongside the existing reconstruction and trigram-prior samples.
+- Corrected unit expansion/decoding for `stride > 1`: each token now consistently
+  occupies `stride × unit_stride` input frames. The previous implementation expanded
+  only by `unit_stride`, which misaligned token durations when stride was increased.
+- Verification: `test_all.py`, `test_clean.py`, `test_fleurs.py`, `test_units.py`,
+  `test_handler.py`, and `test_voice_only.py` pass. The full `test_stage1.py` run did not
+  finish within the available execution window; it is not marked as passed.
+
+## Speaker-slot arrangement for the next data addition
+
+- The existing clean single-speaker recording formerly stored under `data/audio/speaker4/`
+  has been moved to `data/audio/speaker_validation/`. It remains fully excluded from
+  training and is the unseen-speaker validation source.
+- `data/audio/speaker4/` is now an empty input slot for the user's forthcoming fourth
+  clean single-speaker recording. The workflow defaults to training speakers 1–4 and
+  holding out `speaker_validation`. Training cannot start with this four-speaker split
+  until the new speaker4 audio is supplied.
+
+- The autoencoder checkpoint namespace was advanced from `voiceonly_v2` to
+  `voiceonly_v3` because the training/held-out speaker split changed. Old v2 checkpoints
+  are not resumed under the new speaker assignment.
+
+- Added `prosody_memory.py`: extracts frame-level F0, periodicity/voicing confidence,
+  RMS energy, spectral centroid, spectral flatness and pitch movement from the waveform.
+  It stores per-speaker profiles and per-acoustic-unit prosody prototypes for future style
+  conditioning; held-out speakers are excluded.
+- This is not a music-vs-voice classifier. The current voice-only corpus contains no
+  labelled non-vocal examples, so a general vocal/non-vocal classifier cannot be honestly
+  trained from this dataset alone.
+
+- Fixed a critical PCM scaling defect in `audio.read_wav`: the previous code checked the
+  dtype only after converting samples to float, so integer WAV values were not divided by
+  their PCM range. Mono and stereo integer WAVs are now normalized correctly. Stage-1
+  feature-cache keys were versioned so stale unnormalized log-mel caches cannot be reused.
+
+- Neural unit-memory report now includes separate next-unit prediction metrics for
+  held-out segments from seen training speakers and for the completely unseen validation
+  speaker. These sequences are evaluation-only and never enter memory fitting.
+
+
+## V3 audit revision — data flow and coverage guards
+
+- Corrected the workflow's actual shell fallback to the current three available training speakers (`speaker1 speaker2 speaker3`); `speaker4` remains an empty future slot and is added only after its audio exists. `speaker_validation` remains held out.
+- Added workflow preflight checks for every requested train/held-out speaker folder so an empty slot fails before training starts.
+- Stage 1 now rejects a selected training speaker with no eligible training windows and a selected held-out speaker with no unseen-validation windows.
+- Training-window sampling is now balanced by speaker, not merely by source file; a speaker with more recordings no longer receives more total sampling probability.
+- The within-recording validation split now hashes the relative recording path and block index, not the temporary absolute checkout path, making the split stable across different Termux/GitHub runner directories.
+- Checkpoint resume now validates a SHA-256 manifest of the selected audio files as well as the speaker split. Replacing or adding audio cannot silently continue weights trained on a different corpus.
+- Neural unit generation now starts from an observed training-sequence context rather than a uniformly random token prefix. The prefix remains training-only; held-out speakers are used only for evaluation.
+- Acoustic transition matrices now include row-normalized transition probabilities in addition to raw counts. The measured acoustic-unit similarity matrix now initializes the neural memory token embeddings using a positive-eigenvector factorization. Prosody speaker similarity now centers and scales features before cosine similarity to avoid artificial similarity from positive-only F0/energy values.
+- Listening samples now prioritize unseen-speaker validation even when a reference recording is supplied. Reference render filenames and documentation explicitly call these carrier experiments, not verified voice identity transfer.
+- `tests/test_stage1.py` did not finish within the audit time limit; it is not marked as passed. Full perceptual audio quality, real owner-reference identity transfer, and smartphone performance remain unverified.
+
+## V6 merge (Griffin-Lim removed)
+
+The jittery/shaky voice came from iterative phase estimation on an imprecise mel. It is replaced by a phase-locked vocoder driven by an explicit,
+tonic-relative F0 contour. Entries above that mention Griffin-Lim/FGLA describe the old renderer and are historical.
+Finding during the merge: a mel-domain correction applied bin by bin re-imprinted the old pitch's harmonic ripple on the new pitch. The final design smooths the envelope
+cepstrally and only applies broad, clipped corrections. See `tests/test_vocoder.py`.

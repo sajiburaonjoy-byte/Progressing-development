@@ -2,7 +2,7 @@
 import os, sys, time
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from voicelab import audio, master, nn
+from voicelab import audio, master, nn, vocoder
 from voicelab.unitlab import UnitAE
 
 W, OUT = sys.argv[1], sys.argv[2]; os.makedirs(OUT, exist_ok=True)
@@ -86,9 +86,10 @@ for n, (i, j) in enumerate([h for h in held if h[1] - h[0] >= 260][:2]):
     a = i + 5; b2 = a + 248; x = mel[a:b2][None]; u = m.units(x)
     dec = m.decode_units(u); proto = protos[u]
     orig = y[a * audio.HOP:(b2 - 1) * audio.HOP]
+    clip_prosody = vocoder.frame_prosody(orig, b2 - a)
     outs = {"1_original_cleaned": orig,
-            "2_from_discrete_units_decoder": audio.fgla(audio.mel_to_mag(dec * std + mean), None, 100),
-            "3_unit_averages_only": audio.fgla(audio.mel_to_mag(proto * std + mean), None, 100)}
+            "2_from_discrete_units_decoder": vocoder.render(dec * std + mean, *clip_prosody),
+            "3_unit_averages_only": vocoder.render(proto * std + mean, *clip_prosody)}
     for k, w in outs.items():
         z, _ = master.master(w, -18.0, -1.0); audio.wavfile.write(f"{OUT}/units_test_clip{n+1}_{k}.wav", audio.SR, (z * 32767).astype(np.int16))
 print("wrote listening files to", OUT)

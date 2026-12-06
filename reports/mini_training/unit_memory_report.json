@@ -1,0 +1,39 @@
+{
+  "matrix_shape": [
+    64,
+    64
+  ],
+  "embedding_dim": 24,
+  "retained_dimensions": 24,
+  "acoustic_embedding_initialization": "positive-eigenvector-factorization",
+  "prosody_memory_artifact": "prosody_memory.npz",
+  "prosody_memory_status": "descriptive prototypes saved; not yet connected to sequence prediction or waveform decoder",
+  "training_pairs": 17520,
+  "steps": 100,
+  "loss_checkpoints": [
+    4.159010887145996,
+    4.129724502563477,
+    4.0605950355529785,
+    3.896136999130249,
+    3.5628199577331543,
+    3.5070619583129883,
+    3.510270357131958,
+    3.3661866188049316,
+    3.3935136795043945,
+    3.5652599334716797,
+    3.3614938259124756
+  ],
+  "training_next_unit_accuracy": 0.12140410958904109,
+  "context_units": 8,
+  "hidden_dim": 96,
+  "validation_seen": {
+    "pairs": 1680,
+    "next_unit_accuracy": 0.06726190476190476,
+    "cross_entropy": 3.68598920745509
+  },
+  "validation_unseen_speaker": {
+    "pairs": 11064,
+    "next_unit_accuracy": 0.03461677512653651,
+    "cross_entropy": 3.829543761601934
+  }
+}

@@ -133,24 +133,26 @@ class UnitAE:
         return total, float(l1.data), idx
 
     def units(self, mel):
-        """mel (1,T,n_mels) -> unit index per frame (each unit is repeated over its `stride` frames)."""
-        if self.cfg.get("unit_stride", 1) > 1:
-            with nn.no_grad():
-                idxs, _ = self.quantize_np(self.encode(mel).data)
-            out = np.repeat(idxs[0][0], self.cfg["unit_stride"])
-            return np.pad(out, (0, max(0, mel.shape[1] - len(out))), mode="edge")[:mel.shape[1]]
+        """Return one discrete unit ID per input mel frame, expanded to its true duration."""
+        u = int(self.cfg.get("unit_stride", 1))
+        r = int(self.cfg["stride"])
         with nn.no_grad():
-            z = self.encode(mel).data[0]
-            E = self.p["E"].data
-            idx = ((z ** 2).sum(1, keepdims=True) - 2 * z @ E.T + (E ** 2).sum(1)[None]).argmin(1)
-        out = np.repeat(idx, self.cfg["stride"])
-        return np.pad(out, (0, mel.shape[1] - len(out)), mode="edge") if len(out) < mel.shape[1] else out
+            idxs, _ = self.quantize_np(self.encode(mel).data)
+        base = np.asarray(idxs[0][0], dtype=np.int64)
+        out = np.repeat(base, u * r)
+        if len(out) < mel.shape[1]:
+            out = np.pad(out, (0, mel.shape[1] - len(out)), mode="edge")
+        return out[:mel.shape[1]]
 
     def decode_units(self, idx):
-        """idx = per-frame units as returned by units() -> mel frames."""
-        r = self.cfg["stride"]
+        """Decode per-input-frame IDs returned by units(); base units expand over unit_stride and stride."""
+        u = int(self.cfg.get("unit_stride", 1))
+        r = int(self.cfg["stride"])
+        ids = np.asarray(idx, dtype=np.int64)[::(u * r)]
         with nn.no_grad():
-            q = nn.Tensor(self.p["E"].data[idx[::r]][None])
+            q = nn.Tensor(self.p["E"].data[ids][None])
+            if u > 1:
+                q = nn.repeat_time(q, u)
             return self.decode(q).data[0]
 
     def revive_dead(self, idx_count, z_flat, rng):

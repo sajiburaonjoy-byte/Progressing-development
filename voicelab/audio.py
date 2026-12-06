@@ -1,4 +1,4 @@
-"""STFT / log-mel / Griffin-Lim vocoder (NumPy only, CPU)."""
+"""STFT / log-mel analysis and loudness-safe WAV helpers (NumPy only, CPU). Waveform synthesis lives in vocoder.py."""
 import numpy as np
 from scipy.io import wavfile
 from scipy.ndimage import gaussian_filter1d
@@ -69,27 +69,23 @@ def smooth_log_mel(logmel, sigma=0.55):
     return gaussian_filter1d(x, sigma=float(sigma), axis=0, mode="nearest")
 
 
-def griffin_lim(logmel, iters=48, seed=0):
-    mag = mel_to_mag(logmel)
-    # Coherent bin-centred phase progression is a more stable starting point than
-    # independent random phase in every frame (which can sound fluttery).
-    frame = np.arange(mag.shape[0], dtype=np.float64)[:, None]
-    bins = np.arange(mag.shape[1], dtype=np.float64)[None, :]
-    phase = 2.0 * np.pi * frame * bins * (HOP / N_FFT)
-    S = mag * np.exp(1j * phase)
-    length = HOP * (mag.shape[0] - 1)
-    for _ in range(iters):
-        y = istft(S, length)
-        T = stft(y)[:mag.shape[0]]
-        S = mag * T / np.maximum(np.abs(T), 1e-8)
-    return istft(S, length)
-
-
 def read_wav(path):
     sr, y = wavfile.read(path)
+    y = np.asarray(y)
+    source_dtype = y.dtype
     if y.ndim > 1:
-        y = y.mean(1)
-    y = y.astype(np.float64) / (32768.0 if y.dtype.kind == "i" else 1.0)
+        y = y.astype(np.float64).mean(1)
+    # Inspect the original PCM dtype BEFORE conversion; checking after astype(float)
+    # silently skipped integer scaling and fed values around +/-32768 into the model.
+    if np.issubdtype(source_dtype, np.integer):
+        info = np.iinfo(source_dtype)
+        if np.issubdtype(source_dtype, np.unsignedinteger):
+            midpoint = (float(info.max) + 1.0) / 2.0
+            y = (y.astype(np.float64) - midpoint) / midpoint
+        else:
+            y = y.astype(np.float64) / float(max(abs(info.min), info.max + 1))
+    else:
+        y = y.astype(np.float64)
     if sr != SR:
         raise ValueError(f"{path}: expected {SR} Hz, got {sr} (resample first)")
     return y
@@ -104,20 +100,3 @@ def write_wav(path, y):
 def mel_to_mag(logmel):
     """log-mel -> smooth linear magnitude (pseudo-inverse); resolution taken from logmel.shape[1]."""
     return np.maximum(np.exp(logmel) @ mel_bank(logmel.shape[1])[1].T, 0.0)
-
-
-def fgla(mag, phase0=None, iters=100, alpha=0.99, seed=0):
-    """Fast Griffin-Lim (momentum). phase0: initial phase (frames x bins) or None for random."""
-    n = mag.shape[0]
-    if phase0 is None:
-        # Keep phase evolution continuous from frame to frame for each FFT bin.
-        frame = np.arange(mag.shape[0], dtype=np.float64)[:, None]
-        bins = np.arange(mag.shape[1], dtype=np.float64)[None, :]
-        phase0 = 2.0 * np.pi * frame * bins * (HOP / N_FFT)
-    length = HOP * (n - 1)
-    c_prev = mag * np.exp(1j * phase0); t = c_prev
-    for _ in range(iters):
-        T = stft(istft(t, length))[:n]
-        c = mag * T / np.maximum(np.abs(T), 1e-8)
-        t = c + alpha * (c - c_prev); c_prev = c
-    return istft(c_prev, length)

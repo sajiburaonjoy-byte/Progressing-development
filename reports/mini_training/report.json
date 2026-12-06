@@ -1,0 +1,43 @@
+{
+ "step": 300,
+ "K": 64,
+ "stride": 1,
+ "train": {
+  "error": 0.393563449382782,
+  "no_information_baseline": 0.8065608143806458,
+  "windows": 120
+ },
+ "seen": {
+  "error": 0.4406121075153351,
+  "no_information_baseline": 0.8332788348197937,
+  "windows": 70
+ },
+ "unseen": {
+  "error": 0.46530476212501526,
+  "no_information_baseline": 0.7376068234443665,
+  "windows": 120
+ },
+ "per_speaker": {
+  "speaker2": {
+   "error": 0.4442201554775238,
+   "windows": 374,
+   "as_is": false,
+   "held_out": false
+  },
+  "speaker3": {
+   "error": 0.36701273918151855,
+   "windows": 426,
+   "as_is": false,
+   "held_out": false
+  },
+  "speaker4": {
+   "error": 0.4650198221206665,
+   "windows": 461,
+   "as_is": false,
+   "held_out": true
+  }
+ },
+ "units_used": 60,
+ "perplexity": 36.06403339165965,
+ "speaker_leak": 0.14608397733830442
+}

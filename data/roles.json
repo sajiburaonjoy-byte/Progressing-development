@@ -1,0 +1,19 @@
+{
+  "train": [
+    "speaker2",
+    "speaker3"
+  ],
+  "unseen": [
+    "speaker4"
+  ],
+  "reference": [
+    "speaker2",
+    "speaker3"
+  ],
+  "excluded": [
+    "speaker1",
+    "speaker5",
+    "speaker6"
+  ],
+  "note": "3 clean speakers: speaker2 (female) and speaker3 (male) train and are the reference voices; speaker4 (male) is never trained on. speaker1, speaker5, speaker6 are not speakers here (music/effects mixed or edited). Change this file only."
+}

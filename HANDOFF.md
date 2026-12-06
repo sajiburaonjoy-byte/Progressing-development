@@ -1,3 +1,41 @@
+# Revision 4: fresh start guaranteed, nothing old can be resumed
+
+`voicelab/generation.py` (generation `g4-refvoice`): checkpoint and cache names contain the generation; `stage1` deletes everything in `work/` that was written by another generation (or by none) before training, and `--fresh` forces a clean start.
+Workflow: the checkpoint branch is now `ckpt-g4` (the old `ckpt` branch is never read). Input `fresh_start` (default `true`) starts round 1 from scratch; the chained next rounds pass `fresh_start=false` and continue only from `ckpt-g4`.
+All code improvements (V6, refvoice, vocoder, experiment roles, clear sample names) stay; only the learned model and cached features restart.
+
+# Revision 3: the experiment as the owner defined it (clear roles, clear file names)
+
+Owner's concept (restated): clean single-speaker audio only; music/situation audio is never a speaker. Training speakers learn tone/style; one speaker is never trained on (unseen) and only tested.
+Reference voices are real training voices (one male, the female). The unseen speaker's tone/style (melody, Sa-relative pitch) is applied THROUGH the reference voice, and the sounds come from the reference voice itself.
+Changes: `stage1` prints and saves `out/EXPERIMENT_ROLES.txt` (training / unseen / reference / excluded folders). `--reference-speaker speaker2 speaker3` cuts 90 s reference clips from training speakers (workflow input `reference_speakers`, default `speaker2 speaker3`); `--reference-voice` accepts several files.
+Samples are only: `00_unseen_original`, and per reference voice `10_reference_original`, `11_reference_sounds_with_unseen_tone` (V6), `12_unseen_words_in_reference_voice`, `13_unseen_words_tone_predicted_by_model`. The random/invented sequences are behind `--extra-samples` and named `extra_*`. `samples/READ_ME.txt` explains each name.
+`out/tone_report.json` states how well the trained model predicts the unseen speaker's melody from the sounds alone. Mini run: correlation 0.00 (unit identity alone carries no usable tone). So the tone you hear in 11 and 12 is the measured melody (as in V6), not something the model learned yet: a learned tone predictor is the open gap.
+
+# Revision 2: reference voice from real samples (after listening feedback)
+
+Listening feedback on revision 1: samples 4, 6 and 7 still sounded like a better Griffin-Lim, with the male and female voice heard together and less clear than the V6 test file.
+Analysis: the V6 test file is a real recorded waveform of ONE speaker (PSOLA), while samples 4-6 were rendered from a decoded 64-band mel. The decoded mel keeps the training speaker's
+formant movement; adding the reference's average envelope to it produced a hybrid of two vocal tracts, and any vocoder invents the fine waveform detail itself.
+Change: `voicelab/refvoice.py` now builds the output only from the reference recording (unit selection + time-mapped PSOLA). Content = the model's speaker-neutral mel, melody = tonic-relative contour (V6 rule),
+timbre/breath/detail = the reference speaker's own samples. Samples 4-6 use it whenever `--reference-voice` is given; sample 7 stays as the pure V6 baseline (reference's own speech with the source melody).
+Fixed on the way: a PSOLA bug that treated voiced cycles shorter than 8 ms (female voices) as unvoiced when a time map was used.
+Still to listen to: content clarity depends on the unit encoder (recon L1 about 0.35) and on 60-120 s of reference audio.
+
+# Revision 1: V6 merge (Griffin-Lim removed)
+
+What changed:
+
+- Griffin-Lim and Fast Griffin-Lim are deleted (`audio.fgla`, `audio.griffin_lim`, the phase-carrier code in `stage1.py`, `experiments/vocoder_lab*.py`).
+- New `voicelab/vocoder.py` (phase-locked harmonic + noise vocoder, cepstrally smoothed envelope so the source's old pitch cannot leak, two non-iterative envelope-matching passes), `voicelab/pitch.py`, `voicelab/psola.py`.
+- `voicelab/prosody_music.py` is the supplied V6 module with a NumPy fallback backend, so it also runs where Praat cannot be installed.
+- `prosody_memory.npz` now also stores tonic-relative unit pitch prototypes (`unit_tonic_relative_semitones`, `unit_voiced_ratio`, `speaker_tonic_hz`). Generated unit-sequence samples use them as their pitch contour.
+- `stage1.samples` writes: 1 original, 2 cleaned input, 3 repeated by model (source's own contour), 4 reference-profile carrier (V6 rule on the source melody), 5 autonomous units, 6 neural memory, 7 V6 PSOLA sample (reference real waveform + source melody; only with a reference voice).
+- `infer.synthesize` takes `pitch_wav` (tonic-relative melody applied at the chosen register) instead of `gl_iters`.
+- Data: `data/audio` now holds speakers 1-3 (training), 5-6 (`.situation`, excluded) and the former speaker4 recording under `speaker_validation/` (held out). `speaker4/` stays empty for the next training voice.
+
+Not done in this revision (unchanged gaps): the sequence/neural-memory gap (next-unit accuracy 6.7 % seen / 3.5 % unseen in the mini validation), and rhythm/pause/intensity transfer. A trained text model still predicts mel only; its pitch comes from `pitch_wav` or a default contour, so pitch prediction by the model itself is a later stage. Listening validation is still required.
+
 # Audio Handler AI — Handoff
 
 ## Delivery status
@@ -164,3 +202,66 @@ Music clips from both videos are in `data/handler/music/`, jingle/effect clips f
 The male recording with room reverb was dropped from `data/audio/speaker2/`; speaker 2 is now the female voice of the "Learn English from scratch" video (`speaker2_female_000/001.flac`, 754.3 s, no clipping, no loudness change). Its music clips remain in `data/handler/music/`; the male video's music and the first video's jingles stay as music/effect samples; 24 effect-only pieces cut from the female video are in `data/handler/effects/video3_effect_*`.
 Effect removal: `tools/auto_stereo_edit.py` (the voice is mono, effects are stereo, checked on this recording: side/mid median -86 dB for speech). 38 effect events of 0.12-0.9 s found, effect-only parts cut (10.8 s), frames that are periodic AND mono (speech, plus 120 ms around them) kept with the stereo mask. Measured on a simulation (clean speech + synthetic stereo effects, 6 events, 3 of them overlapping a word start): speech away from effects unchanged (SI-SDR > 100 dB), effect-only frames silenced (median -120 dB, 4 % of them above -50 dB), 4 % of the speech frames near an effect lost (~80 ms), SI-SDR of the near-effect frames 10th percentile 10.7 dB. Not measured on real tonal effects beyond spectrogram checks of 4 events (effect blobs removed, neighbouring words intact).
 No continuous background music was found in this recording (no stationary harmonic section; stereo effects only); music that is mono and quiet under the voice cannot be detected by this method.
+
+## Voice-only pre-text generation revision (2026-12-04)
+
+This revision supersedes the earlier Stage-1 owner decision to train on music/situation mixtures and the earlier workflow setting that forced speakers 1-6 into training.
+
+### Current objective
+
+- Stage 1 is audio-only and voice-only. No transcript, text conditioning, music mixture, sound-effect mixture, situation classifier, or automatic denoising is used by the current training workflow.
+- `voicelab.stage1.list_files()` excludes any speaker folder marked `.situation`; this removes the music/situation source folders from the current sound-learning dataset.
+- GitHub workflow defaults for the next data addition: `speaker1`, `speaker2` (female voice), and `speaker3` are current training speakers; the forthcoming owner-supplied `speaker4` becomes a training speaker only after its audio is uploaded; the archived clean voice has been moved to `speaker_validation` and is completely held out for unseen-speaker validation. The current default workflow can train the three populated speakers now; add `speaker4` only after its new audio is supplied.
+- `--denoise 0` leaves source audio unchanged for this phase. Noise cleanup is deferred to a later manual preparation pass.
+- The voice-only model has a distinct `unitae_voiceonly_v3_...` checkpoint name. It cannot silently resume the previous mixed-situation Stage-1 checkpoint. A checkpoint also refuses to resume if its train/held-out speaker split differs.
+
+### Pre-text sound generation
+
+- Added `voicelab/sound_prior.py`: learns a smoothed unit-transition prior from sound-unit sequences produced by the trained Stage-1 codebook. It does not use transcripts or phoneme labels.
+- After Stage-1 training, the workflow fits and saves `work/ckpt/sound_prior_voiceonly_v2.npz` and writes `out/sound_prior_report.json`.
+- The listening renderer now emits a sampled autonomous sound-unit sequence in addition to ordinary input reconstruction.
+- The prior is an initial sequence generator, not yet a learned linguistic language model. Whether its output sounds speech-like must be judged from the listening samples; the smoke test checks execution and file creation only.
+
+### Owner reference voice
+
+- Optional reference input path: `data/reference_voice/reference.wav` (a placeholder README is included; the owner's actual recording was not present in the supplied source archive).
+- The reference audio is kept outside `data/audio/` and is never added to the training-speaker set.
+- The renderer measures the reference speaker's stable spectral profile and median F0 (register); there is no phase initialization any more. It applies either a learned training-speaker sound pattern or a sampled autonomous sound-unit sequence to that carrier.
+- Output labels: `4_reference_profile_carrier_experiment.wav` and `5_reference_profile_autonomous_experiment.wav`; these are experiments, not verified voice identity transfer.
+- This is an experimental carrier-based voice rendering path, not verified high-fidelity voice cloning. Waveforms are rendered by the phase-locked harmonic+noise vocoder (Griffin-Lim removed). A clean owner recording is required before the actual reference-voice result can be evaluated.
+
+### Source changes
+
+- `voicelab/stage1.py`: `.situation` exclusion, explicit train/held-out split, separate v2 checkpoint, reference carrier, autonomous sound-prior integration.
+- `voicelab/sound_prior.py`: new sound-unit transition prior and sequence sampler.
+- `.github/workflows/train.yml`: no FLEURS fetch or music/situation training; voice-only split, denoising off, optional reference voice.
+- `.github/workflows/tests.yml`: includes `tests/test_voice_only.py`.
+- `tests/test_voice_only.py`: checks situation-folder exclusion, explicit unseen speaker isolation, sound prior, reference profile, and end-to-end CLI smoke synthesis.
+- `README.md`: Stage-1 objective and workflow updated; previous music/situation Stage-1 instructions removed from the current workflow.
+
+### Verification in this revision
+
+| Check | Result |
+|---|---|
+| `python tests/test_all.py` | PASS |
+| `python tests/test_clean.py` | PASS |
+| `python tests/test_speech_music.py` | PASS (legacy module tests; not used by current Stage-1 workflow) |
+| `python tests/test_voice_only.py` | PASS, including 3-step CLI smoke and reference-voice autonomous sample creation |
+| `python tests/test_handler.py` | PASS (12 tests, 1 skipped) |
+| `python tests/test_fleurs.py` | PASS (legacy fetch tests; FLEURS is not used by current Stage-1 workflow) |
+| Workflow YAML parse | PASS |
+| `python tests/test_stage1.py` | TIMEOUT in this environment; no pass/fail result |
+| `python tests/test_separator.py` | TIMEOUT in this environment; no pass/fail result |
+
+The 3-step smoke run verifies integration only. It is deliberately not presented as an audio-quality result or a successful long training run.
+
+
+## V3 follow-up audit fixes
+
+- GitHub workflow fallback now uses only the three currently populated training speakers; empty `speaker4` is not requested until supplied.
+- Speaker sampling mass is balanced across speakers, not recordings.
+- Train and held-out split validation now fails if a requested speaker has no eligible windows.
+- Block split uses relative file paths for reproducibility across runner paths.
+- Checkpoint resume verifies selected-audio SHA-256 manifest and speaker split.
+- Unit sequence generation starts from a real training prefix; acoustic transition probabilities are exported row-normalized; prosody similarity is centered/scaled.
+- Reference renders are explicitly experimental carrier outputs. Unseen-speaker samples are selected first.

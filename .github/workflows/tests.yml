@@ -19,4 +19,9 @@ jobs:
           python tests/test_fleurs.py
           python tests/test_handler.py
           python tests/test_speech_music.py
+          python tests/test_voice_only.py
+          python tests/test_vocoder.py
+          python tests/test_refvoice.py
+          python tests/test_generation.py
+          python tests/test_roles.py
           python tests/test_separator.py

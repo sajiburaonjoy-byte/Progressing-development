@@ -107,17 +107,18 @@ def test_training_targets_remove_static_voice_signature():
 
 
 def test_vocoder_phase_and_smoothing_are_stable():
-    from voicelab import audio
+    from voicelab import audio, vocoder
     rng = np.random.default_rng(7)
     lm = rng.normal(-3.0, 0.4, (24, 64)).astype(np.float32)
     sm = audio.smooth_log_mel(lm, sigma=0.55)
     assert sm.shape == lm.shape and np.isfinite(sm).all()
-    # A coherent-phase Griffin-Lim render must remain finite and deterministic.
-    mag = audio.mel_to_mag(sm[:12])
-    a = audio.fgla(mag, None, 8)
-    b = audio.fgla(mag, None, 8)
+    # The phase-locked renderer must stay finite and deterministic, and Griffin-Lim must be gone.
+    f0 = np.full(12, 140.0)
+    a = vocoder.render(sm[:12], f0)
+    b = vocoder.render(sm[:12], f0)
     assert np.isfinite(a).all() and np.array_equal(a, b)
-    print("stable coherent-phase vocoder + temporal mel smoothing: True")
+    assert not hasattr(audio, "fgla") and not hasattr(audio, "griffin_lim")
+    print("stable phase-locked vocoder + temporal mel smoothing, no Griffin-Lim: True")
 
 def test_gradients_speaker_text_features():
     from voicelab.nlp_hook import PunctuationFeatures

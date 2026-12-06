@@ -1,0 +1,5 @@
+{
+  "training_sequences": 91,
+  "unit_stride": 4,
+  "stride": 1
+}

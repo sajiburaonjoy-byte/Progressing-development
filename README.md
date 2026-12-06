@@ -1,7 +1,8 @@
 # voicelab — own text->speech model, NumPy only, CPU, resumable
 
 Pipeline: text -> fixed Bengali vocab -> conv encoder -> duration predictor -> length regulator
--> style-conditioned conv decoder -> log-mel -> Griffin-Lim -> wav.
+-> style-conditioned conv decoder -> log-mel -> phase-locked harmonic+noise vocoder (explicit F0 contour) -> wav.
+Griffin-Lim has been removed from the project.
 
 Speaker identity embeddings are disabled. Multi-speaker training learns a shared output voice;
 a reference WAV supplies only speaker-neutral style/tone (relative pitch movement, energy,
@@ -23,35 +24,49 @@ Flat start (proportional split) -> train -> model's per-token mel prototypes -> 
 On the synthetic corpus: boundary error 1.78 -> 0.65 frames (oracle floor 0.62).
 
 
-## Stage 1 — audio only (hear and repeat sounds, no text)
+## Stage 1 — voice-only sound learning (no text, no music)
 
-    python -m voicelab.ingest VIDEOS data/audio          # video/audio -> 16 kHz mono FLAC pieces (needs ffmpeg)
-    python -m voicelab.stage1 --audio data/audio --work work --out out --minutes 300
+Stage 1 first learns sound units from clean speaker-only recordings. It does not train on transcripts or text, and it does not train the music/situation classifier in this stage. Folders marked `.situation` are excluded from the voice-only dataset.
 
-Sub-folder name = speaker. Training resumes automatically; each recording's stable spectral envelope is
-normalised away before learning, while dynamic pitch/energy movement and timing remain. The default
-single-level codebook and temporal latent smoothing reduce code flicker. `out/report.txt` reports
-speaker leakage in the base units and held-out reconstruction; listening samples use a shared neutral
-spectral baseline rather than restoring the source speaker's timbre.
+- **Who is who lives in one file: `data/roles.json`.** Currently: training + reference voices `speaker2` (female) and `speaker3` (male);
+  unseen speaker `speaker4` (male, never trained on); not speakers at all (never read): `speaker1`, `speaker5`, `speaker6`
+  (speech mixed with music/effects or edited). Change roles only in that file. Every run prints and saves them
+  (`out/EXPERIMENT_ROLES.txt`, `out/RUN_INFO.json`).
 
-## FLEURS Bengali (google/fleurs, bn_in) - fetched in shards, never all at once
+Run:
 
-    python -m voicelab.fleurs fetch --split train --n 1000 --out data/_stream --work work
-    python -m voicelab.stage1 --audio data/audio data/_stream --work work --out out --minutes 110
-    python -m voicelab.fleurs commit --work work --minutes-used 120      # cursor moves only after training worked
+    python -m voicelab.stage1 --audio data/audio --work work --out out --denoise 0 --roles data/roles.json
 
-The Hub file is read row group by row group (range reads); the shard goes to the git-ignored scratch folder `data/_stream`
-and disappears with the runner. Only the model, the cursor and the transcript manifest (a few MB) are saved to branch `ckpt`.
-FLEURS has no speaker id: pseudo-speakers = gender + clustered voice signature (centroids frozen after the first shard), so
-the "unseen voice" test means a held-out voice GROUP. Transcripts are stored in `work/fleurs/manifest.jsonl` for stages 2/3.
-FLEURS bn_in is Bengali as spoken in India, read speech, CC-BY-4.0; add Bangladeshi voices (own recordings, videos) for the accent.
+Integer PCM input is normalized before feature extraction; the Stage-1 cache version was
+changed so features created under the earlier scaling bug are not reused.
+
+The Stage-1 autoencoder learns a shared acoustic-unit representation. `out/acoustic_unit_matrices.npz`
+contains token acoustic prototypes and token similarity; `out/acoustic_unit_report.json`
+contains per-speaker unit-distribution similarity and transition matrices. `out/prosody_memory.npz`
+and its JSON report preserve F0, voicing confidence, frame energy, spectral centroid,
+spectral flatness, pitch movement, and per-unit prosody prototypes for future style conditioning.
+A compact NumPy neural next-unit memory is saved as `work/ckpt/unit_memory_<generation>.npz`.
+It predicts local unit sequences without text; sampled sequences are experimental sound patterns,
+not yet intelligible speech. The current voice-only stage does not train a general music-vs-voice
+classifier; that would require a separate, deliberately labelled non-vocal dataset.
+
+For the owner-reference-voice playground, place a 16 kHz mono or decodable audio recording
+at `data/reference_voice/reference.wav`. It is not added to the training speakers. The
+renderer uses its measured spectral profile and its register (median F0) as an experimental
+output carrier. This is not finished voice cloning; naturalness and identity fidelity must be
+verified by listening to actual outputs.
+
+Every checkpoint and cache file carries the pipeline generation (`voicelab/generation.py`, currently `g4-refvoice`). A training run only resumes checkpoints of the SAME generation; anything older is deleted before training starts, and `--fresh` forces a clean start. Checkpoint resume now also validates a content hash of the selected audio files, in addition to the speaker split; changed audio or an older checkpoint without a manifest requires a fresh `work/ckpt` directory. The neural
+unit memory is rebuilt from the current codebook and current training-speaker split after
+each Stage-1 run, so stale token IDs are not reused after codebook changes.
+
+## Later stages — text and situation learning
+
+Text/transcript alignment and Text-to-Speech training are deliberately deferred until the model has a more reliable audio representation and pre-text sound-generation behaviour. Music separation and environment/situation understanding are also separate later tasks; they are not part of this Stage-1 training objective.
 
 ## GitHub
 
-Training starts ONLY by hand (Actions -> train -> Run workflow; inputs: minutes 10..160, FLEURS utterances per run, units). It runs
-the quick tests (~15 s), restores `ckpt`, fetches the next FLEURS shard, trains, advances the cursor, saves `ckpt` and uploads `out/`.
-A push only runs `tests.yml` (about 1 minute). Plan for the free 2000 min/month: 4 runs x 110 min = about 440 min.
-
+Training starts only by hand (Actions → train → Run workflow). The workflow runs the quick checks, verifies that every selected speaker folder contains audio, restores the checkpoint branch, trains only on the selected voice folders, keeps the selected unseen speaker out of training, optionally uses `data/reference_voice/reference.wav` for experimental spectral-profile/phase-carrier samples (not verified voice identity transfer), saves the voice-only checkpoint, and uploads listening results. A push only runs `tests.yml`.
 
 ## Audio handler
 
@@ -85,32 +100,49 @@ Both files use source-file seconds for `start` and `end`. Keep each entry tied t
 
 - Text-model training removes each utterance's stationary per-frequency spectral envelope before learning the acoustic target. The style reference is used for relative pitch/energy movement, articulation and speaking rate; stable speaker timbre is not a training target. Speaker-ID embeddings remain disabled.
 - Stage 1 adds a small batch-level speaker-mean invariance penalty. The report still measures residual speaker leakage; identity-free behaviour is not assumed merely because speaker-ID embeddings are absent.
-- Synthetic listening samples use light temporal log-mel smoothing and coherent Griffin-Lim phase initialization to reduce frame-to-frame flutter.
+- Listening samples use light temporal log-mel smoothing, then the phase-locked vocoder (`voicelab/vocoder.py`). Voiced sound is a sum of harmonics whose phase is the integral of an explicit F0 contour, so there is no iterative phase search and no flutter from phase inconsistency.
 - The female speaker's two FLAC segments are metadata-repaired and effect-cleaned conservatively using paired mid/side snippets. See `reports/speaker2_effect_cleanup_000.json` and `reports/speaker2_effect_cleanup_001.json` for the exact edits and skipped low-confidence events.
 
-## Speech over background music (stage 1)
+## Deferred audio-situation work
 
-Owner decision: the model should also learn the situation (background music, effects, room) of a recording, so real recordings with music
-are trained AS THEY ARE (speaker5 = video 2, speaker6 = video 4; all four video speakers are male, all different). A folder that contains a
-file named `.asis` skips the stage-1 denoise (speaker3..6 have one; the stationary-noise subtraction would eat the music). No separation or
-extra filtering is applied. Optional extra: synthetic mixing, i.e. clean speakers + music as input with the clean speech as target
-(off by default; useful if a later stage should hear speech through music while ignoring it):
+Music/effects understanding, separation, and noise reduction are intentionally outside the current voice-only Stage-1 objective. The `.situation` source folders remain in the repository for later experiments but are excluded from the voice-learning dataset. The audio-handler project remains separate.
 
-    python -m voicelab.stage1 --audio data/audio --work work --out out --minutes 300 --music-prob 0.5 [--music-dir data/handler/music] [--music-snr 3 25]
+## Stage 1 — pre-text acoustic learning
 
-With `--music-prob p`, a fraction p of the training windows get background music (real clips from `--music-dir`, procedural music as fallback;
-speech-to-music 3..25 dB, new music/level every ~15 s, deterministic per file). The input carries the music, the target is the clean speech's
-neutral log-mel, so the units must keep pitch movement, energy, articulation and timing and ignore the music. `out/report.txt` adds the
-error with music next to the clean-input error. Speaker-ID embeddings stay disabled. Test: `python tests/test_speech_music.py`.
+The voice-only Stage-1 run also builds two explicit memory artifacts from training
+speakers only:
 
-Extracted-audio tool: `python -m voicelab.handler extract SRC DST` (mid + side), `python tools/denoise_videos.py RAW OUT PREFIX --strength S`.
+- `out/acoustic_unit_matrices.npz` and `out/acoustic_unit_report.json`: per-speaker
+  acoustic-unit distributions, transition matrices, token acoustic prototypes, and
+  token-to-token similarity. These are unlabeled acoustic similarities, not verified
+  phoneme identities.
+- `work/ckpt/unit_memory_<generation>.npz` and `out/unit_memory_report.json`: a small
+  NumPy neural next-unit predictor. It learns local sequences of acoustic tokens and
+  can sample token sequences without text. This is a pre-text sound-pattern prior, not
+  yet a coherent speech-language model.
 
-## Situations and effects (stage 1) and the optional separator
+## Pitch, tone and the V6 method (replaces Griffin-Lim)
 
-Owner decision: the model also learns studio effects, background music and the room, because nobody can know in what situation a user's own audio was recorded.
-- Real recordings with music (speaker5, speaker6) are trained as they are; their folders carry `.asis` (no stage-1 denoise) and `.situation` (never used as a clean voice stem by the handler/separator).
-- `--situation-prob P` (workflow input `situation`, default 0.3): a share P of the training windows get music and real sound-effect clips (`data/handler/effects`, procedural fallback) added; input = target = the whole mixture, so effects and music are learned too. `--music-prob` (clean-target variant) is still there but off.
-- Optional separator for people who do want the voice without music/effects: `python -m voicelab.handler train --target separator --minutes 60` (workflow `audio-handler`, input `target`), then `python -m voicelab.handler separate FILE_OR_DIR OUT_DIR` writes `NAME.speech.flac` and `NAME.rest.flac` (speech + rest = the original). It refuses to run without a trained checkpoint. Quality is reported as SI-SDR improvement per scenario in `work/handler/separator.tsv` and the training result.
-- `train.yml` now defaults to local audio only (`fleurs_utts` = 0) and counts its own minutes for chained rounds.
+Speech pitch is treated as a continuous melody measured from a tonic: `Sa` = the speaker's median F0, and every voiced frame is a
+signed number of semitones from Sa. Sargam names are descriptive labels only; pitch is never snapped to a scale.
 
-Owner decision: speakers 1-6 are all trained on, none is held out. `--train-speakers speaker1 ... speaker6` (set in `train.yml`) keeps them out of the unseen-voice test and frees any speaker an earlier run had held out. With no held-out speaker the report shows "UNSEEN voices (none)"; seen-voice held-out windows (other parts of the same recordings) are still reported. To get an unseen-voice test again, remove the flag or name fewer speakers.
+- `voicelab/pitch.py`: NumPy F0 tracker (autocorrelation + dynamic programming); no external pitch library required.
+- `voicelab/psola.py`: NumPy TD-PSOLA (re-pitch a real waveform, same length, same vocal-tract resonances).
+- `voicelab/prosody_music.py`: the V6 experiment, tonic-relative pitch transfer. The reference voice's real waveform and resonances are
+  the carrier; only the target's F0 melody is used (30 % of the register difference kept as gravity, contour gain 0.9). Uses Praat
+  PSOLA (`praat-parselmouth`, listed in `requirements.txt`) and falls back to the NumPy backend if Praat cannot be installed; `backend="numpy"|"praat"|"auto"`.
+- `voicelab/refvoice.py`: speaks model content in a reference voice using that voice's REAL recorded samples (unit selection over speaker-neutral mel frames, then time-mapped PSOLA at an explicit F0 contour). Used for every reference-voice sample and for `infer --reference-voice`. Because nothing is synthesized from a mel, the training speaker's formant movement cannot mix with the reference voice (the male+female hybrid heard with vocoder-based renders). Needs about 60-120 s of reference audio.
+- `voicelab/vocoder.py`: harmonic + noise vocoder, now only the fallback when no reference voice is given (neutral listening copies). Needs an F0 contour: the source window's own contour, a
+  V6-style transferred contour, or the tonic-relative unit pitch prototypes saved in `out/prosody_memory.npz`.
+
+    python tests/test_vocoder.py
+
+## The Stage-1 experiment in one picture
+
+    unseen speaker (never trained on) --tone/style--> applied through --> reference voice (real recorded sounds of a training voice)
+    training speakers: learn the sounds and tone      music/situation folders: never used as speakers
+
+    python -m voicelab.stage1 --audio data/audio --work work --out out --denoise 0 \
+      --roles data/roles.json
+
+Read `out/EXPERIMENT_ROLES.txt`, `out/samples/READ_ME.txt` and `out/tone_report.json` first.

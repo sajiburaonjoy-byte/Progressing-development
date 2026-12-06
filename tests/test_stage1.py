@@ -54,7 +54,8 @@ def main():
     assert "unseen" in rep and "speaker_leak" in rep and len(rep["noise"]) == 6, rep
     assert rep["speaker_leak"] < 0.45, rep["speaker_leak"]  # synthetic multi-speaker identity-leak guard
     wavs = os.listdir(os.path.join(out, "samples"))
-    assert len(wavs) == 6 and any("unseen" in w for w in wavs), wavs
+    assert len(wavs) >= 10 and any("unseen" in w for w in wavs), wavs
+    assert any("5_autonomous_synthesis" in w for w in wavs), wavs
     print("stage1 OK", {k: rep[k] for k in ("step", "units_used", "speaker_leak")}, rep["train"], rep["unseen"])
 
 

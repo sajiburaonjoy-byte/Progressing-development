@@ -1,0 +1,11 @@
+stage-1 report  (step 300, 64 units, 16 ms per unit)
+error = mean |difference| of normalised log-mel, lower is better
+   training audio                                 0.394   (predicting the average frame: 0.807)
+   held-out audio, voices seen in training        0.441   (predicting the average frame: 0.833)
+   held-out audio, UNSEEN voices                  0.465   (predicting the average frame: 0.738)
+error per speaker (training and held-out audio windows):
+   speaker2     0.444  (374 windows)
+   speaker3     0.367  (426 windows)
+   speaker4     0.465  (461 windows)  [unseen voice]
+units used 60 of 64, effective number 36
+speaker leak in units: 14.6 %  (0 % = units carry only the sound, 100 % = units mostly identify the speaker)

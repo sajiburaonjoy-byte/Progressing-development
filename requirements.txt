@@ -2,3 +2,4 @@ numpy
 scipy
 pyarrow
 huggingface_hub
+praat-parselmouth>=0.4.5
