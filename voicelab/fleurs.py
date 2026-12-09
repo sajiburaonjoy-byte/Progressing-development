@@ -18,6 +18,9 @@ What happens
   * The cursor moves only with `commit`, i.e. after training worked.  A failed run repeats the same shard.
   * Transcripts are kept in work/fleurs/manifest.jsonl (small) for the later text stages; stage 1 never reads them.
 
+The FLEURS file names are DISCOVERED from the Hub listing (parquet on main or refs/convert/parquet, else the tar.gz + tsv, else the official
+Google storage tarball); a guessed path once gave HTTP 404.
+
 Licence of the data: CC-BY-4.0 (Google FLEURS) - keep the attribution.
 """
 import argparse
@@ -44,37 +47,45 @@ MIN_SEC, MAX_SEC = 1.0, 45.0
 
 # ----------------------------------------------------------------------------------------------- sources
 class ParquetSource:
-    """One FLEURS parquet file read row group by row group (range reads from the Hub, or a local/downloaded file)."""
+    """FLEURS parquet file(s), read row group by row group (range reads from the Hub when possible, else a disk copy)."""
 
-    def __init__(self, split, token=None, local=None):
-        import pyarrow.parquet as pq
-        self.split, self.token, self.rel = split, token, f"{CONFIG}/{split}-00000-of-00001.parquet"
-        self.local = local
-        self._open()
-        md = self.pf.metadata
-        self.sizes = [md.row_group(i).num_rows for i in range(md.num_row_groups)]
+    def __init__(self, split, token=None, local=None, rels=None, revision="main"):
+        self.split, self.token, self.revision = split, token, revision
+        self.rels = list(rels) if rels else [f"{CONFIG}/{split}-00000-of-00001.parquet"]
+        self.locals = [local] if isinstance(local, str) else (list(local) if local else [None] * len(self.rels))
+        self.pfs = [None] * len(self.rels)
+        for i in range(len(self.rels)):
+            self._open(i)
+        self.index = []
+        for i, pf in enumerate(self.pfs):
+            md = pf.metadata
+            self.index += [(i, j) for j in range(md.num_row_groups)]
+        self.sizes = [self.pfs[i].metadata.row_group(j).num_rows for i, j in self.index]
 
-    def _open(self):
+    def _open(self, i):
         import pyarrow.parquet as pq
-        if self.local:
-            self.pf = pq.ParquetFile(self.local); return
-        try:
-            from huggingface_hub import HfFileSystem
-            self._f = HfFileSystem(token=self.token).open(f"datasets/{REPO}/{self.rel}", "rb")
-            self.pf = pq.ParquetFile(self._f)
-        except Exception as e:                       # fall back: file goes to DISK (not RAM, not git)
-            print(f"range reads unavailable ({type(e).__name__}: {e}); downloading the file to disk instead")
-            from huggingface_hub import hf_hub_download
-            self.local = hf_hub_download(REPO, self.rel, repo_type="dataset", token=self.token)
-            self.pf = pq.ParquetFile(self.local)
+        if self.locals[i]:
+            self.pfs[i] = pq.ParquetFile(self.locals[i]); return
+        rel = self.rels[i]
+        if self.revision == "main":
+            try:
+                from huggingface_hub import HfFileSystem
+                self.pfs[i] = pq.ParquetFile(HfFileSystem(token=self.token).open(f"datasets/{REPO}/{rel}", "rb")); return
+            except Exception as e:
+                print(f"range reads unavailable ({type(e).__name__}: {e}); downloading the file to disk instead")
+        from huggingface_hub import hf_hub_download
+        self.locals[i] = hf_hub_download(REPO, rel, repo_type="dataset", revision=self.revision, token=self.token)
+        self.pfs[i] = pq.ParquetFile(self.locals[i])
 
     def rows(self, g, tries=3):
         """Rows of row group g, a few at a time; a dropped connection restarts the group and skips what was delivered."""
+        i, j = self.index[g]
         done = 0
         for attempt in range(tries):
             try:
                 seen = 0
-                for batch in self.pf.iter_batches(batch_size=8, row_groups=[g], columns=COLS):
+                cols = [c for c in COLS if c in self.pfs[i].schema_arrow.names]
+                for batch in self.pfs[i].iter_batches(batch_size=8, row_groups=[j], columns=cols):
                     for r in batch.to_pylist():
                         seen += 1
                         if seen > done:
@@ -84,7 +95,163 @@ class ParquetSource:
                 if attempt == tries - 1:
                     raise
                 print(f"read error on group {g} ({type(e).__name__}); retry {attempt + 1}/{tries - 1}")
-                time.sleep(5 * (attempt + 1)); self._open()
+                time.sleep(5 * (attempt + 1)); self._open(i)
+
+
+class TarSource:
+    """FLEURS as a .tar.gz of wav files (+ a tsv with gender/transcripts), streamed from the beginning, never stored whole.
+
+    Groups are consecutive chunks of CHUNK utterances in tar order; groups must be read in increasing order
+    (sequential = True), the cursor therefore simply continues where the last shard stopped."""
+    sequential = True
+    CHUNK = 50
+
+    def __init__(self, opener, meta=None, split="train", chunk=None, split_in_path=False):
+        self.opener, self.meta, self.split, self.split_in_path = opener, meta or {}, split, split_in_path
+        self.chunk = chunk or self.CHUNK
+        n = len(self.meta) if self.meta else self.chunk * 200
+        self.sizes = [self.chunk] * max(1, -(-n // self.chunk))
+        self._it, self._gi, self._count = None, 0, 0
+
+    def _members(self):
+        import tarfile
+        tar = tarfile.open(fileobj=self.opener(), mode="r|gz")
+        for ti in tar:
+            name = ti.name
+            if not ti.isfile() or not name.lower().endswith((".wav", ".flac")):
+                continue
+            if self.split_in_path and f"/{self.split}/" not in name and f"/{'dev' if self.split == 'validation' else self.split}/" not in name:
+                continue
+            data = tar.extractfile(ti).read()
+            yield name, data
+
+    def rows(self, g, tries=2):
+        if self._it is None or g < self._gi:
+            self._it, self._gi, self._count = self._members(), 0, 0
+        while self._gi < g:
+            for _ in range(self.chunk):
+                if next(self._it, None) is None:
+                    break
+            self._count += self.chunk; self._gi += 1
+        for _ in range(self.chunk):
+            item = next(self._it, None)
+            if item is None:
+                break
+            name, data = item
+            base = os.path.basename(name)
+            m = self.meta.get(base, {})
+            yield {"id": m.get("id", abs(hash(base)) % 10 ** 9), "path": name, "audio": {"bytes": data, "path": name},
+                   "transcription": m.get("transcription", ""), "raw_transcription": m.get("raw", ""), "gender": m.get("gender")}
+        self._gi = g + 1
+
+
+def parse_tsv(text, split_filter=None):
+    """FLEURS tsv (no header): id, file_name, raw transcription, transcription, tokens, num_samples, gender."""
+    meta = {}
+    for line in text.splitlines():
+        c = line.rstrip("\n").split("\t")
+        if len(c) < 7:
+            continue
+        try:
+            rid = int(c[0])
+        except ValueError:
+            continue
+        meta[c[1]] = {"id": rid, "raw": c[2], "transcription": c[3], "gender": c[6].strip().lower() or None}
+    return meta
+
+
+def _http_opener(url, token=None):
+    import urllib.request
+
+    def opener():
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"} if token else {})
+        return urllib.request.urlopen(req, timeout=120)
+    return opener
+
+
+SPLIT_ALIASES = {"train": ("train",), "validation": ("validation", "dev"), "test": ("test",)}
+GOOGLE_STORAGE = "https://storage.googleapis.com/xtreme_translations/FLEURS102/{config}.tar.gz"
+
+
+def choose(listings, split, config=CONFIG):
+    """Pick the FLEURS files of this config/split out of {revision: [repo files]}; returns a plan dict or None."""
+    names = SPLIT_ALIASES.get(split, (split,))
+    def in_split(path):
+        parts = path.replace("\\", "/").split("/")
+        stem = parts[-1].split(".")[0].split("-")[0]
+        return any(stem == n or n in parts[:-1] for n in names)
+    for rev, files in listings.items():
+        pq = sorted(f for f in files if f.endswith(".parquet") and config in f and in_split(f))
+        if pq:
+            return {"kind": "parquet", "revision": rev, "files": pq}
+    for rev, files in listings.items():
+        tars = sorted(f for f in files if f.endswith((".tar.gz", ".tgz")) and config in f)
+        sel = [f for f in tars if in_split(f)] or []
+        if sel:
+            tsv = [f for f in files if f.endswith(".tsv") and config in f and in_split(f)]
+            return {"kind": "tar", "revision": rev, "tar": sel[0], "tsv": tsv[0] if tsv else None, "split_in_path": False}
+    return None
+
+
+def list_repo(token=None, log=print):
+    from huggingface_hub import HfApi
+    api, out = HfApi(token=token), {}
+    for rev in ("main", "refs/convert/parquet"):
+        try:
+            out[rev] = list(api.list_repo_files(REPO, repo_type="dataset", revision=rev))
+            log(f"  {rev}: {len(out[rev])} files")
+        except Exception as e:
+            log(f"  {rev}: cannot list ({type(e).__name__}: {str(e)[:120]})")
+    return out
+
+
+def open_source(split, token=None, local=None, log=print, listings=None):
+    """Find FLEURS bn_in on the Hub (file names are discovered, never guessed) and fall back to the official tarball."""
+    if local:
+        return ParquetSource(split, token, local)
+    log(f"looking for {REPO} {CONFIG} {split} on the Hub")
+    try:
+        listings = listings if listings is not None else list_repo(token, log)
+    except Exception as e:
+        log(f"  Hub listing failed ({type(e).__name__}: {e})"); listings = {}
+    plan = choose(listings, split)
+    errors = []
+    if plan and plan["kind"] == "parquet":
+        log(f"  using parquet {plan['revision']}: {plan['files']}")
+        try:
+            return ParquetSource(split, token, rels=plan["files"], revision=plan["revision"])
+        except Exception as e:
+            errors.append(f"parquet {plan['files']}: {type(e).__name__}: {e}")
+            log(f"  parquet failed: {errors[-1]}")
+    if plan and plan["kind"] == "tar":
+        log(f"  using tarball {plan['tar']} (+ {plan['tsv']})")
+        try:
+            from huggingface_hub import hf_hub_url, hf_hub_download
+            meta = {}
+            if plan["tsv"]:
+                meta = parse_tsv(open(hf_hub_download(REPO, plan["tsv"], repo_type="dataset", revision=plan["revision"], token=token), encoding="utf-8").read())
+            return TarSource(_http_opener(hf_hub_url(REPO, plan["tar"], repo_type="dataset", revision=plan["revision"]), token), meta, split)
+        except Exception as e:
+            errors.append(f"tarball {plan['tar']}: {type(e).__name__}: {e}")
+            log(f"  tarball failed: {errors[-1]}")
+    url = GOOGLE_STORAGE.format(config=CONFIG)
+    log(f"  trying the official Google storage tarball {url}")
+    try:
+        import urllib.request
+        urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=60).close()
+        return TarSource(_http_opener(url), {}, split, split_in_path=True)
+    except Exception as e:
+        errors.append(f"google storage: {type(e).__name__}: {e}")
+    hint = sorted({f for fs in listings.values() for f in fs if CONFIG in f or "bn" in f.split("/")[0]})[:40]
+    raise SystemExit("FLEURS could not be opened. Tried: " + " | ".join(errors or ["no matching file on the Hub"]) + "\nfiles on the Hub mentioning bn: " + json.dumps(hint))
+
+
+def guess_gender(y):
+    """'f' / 'm' from the median pitch when the metadata has no gender (rough: above 165 Hz = female)."""
+    from . import pitch
+    t, f, _ = pitch.track_f0(y[: 10 * audio.SR], audio.SR, step=0.02)
+    v = f[f > 0]
+    return ("f" if np.median(v) > 165 else "m") if len(v) > 20 else "o"
 
 
 # ----------------------------------------------------------------------------------------------- helpers
@@ -165,7 +332,7 @@ def fetch(source, split, n, out, work, seed=0, log=print):
     G = len(source.sizes)
     if cs["pos"] >= G:
         cs["epoch"] += 1; cs["pos"] = 0; log(f"{split}: all {G} row groups seen, starting epoch {cs['epoch'] + 1}")
-    order = np.random.default_rng(seed + 1000 * cs["epoch"]).permutation(G)
+    order = np.arange(G) if getattr(source, "sequential", False) else np.random.default_rng(seed + 1000 * cs["epoch"]).permutation(G)
     scratch = os.path.join(out, "_incoming"); shutil.rmtree(out, ignore_errors=True); os.makedirs(scratch)
     items, sigs, pos, t0 = [], [], cs["pos"], time.time()
     while pos < G and len(items) < n:
@@ -176,13 +343,17 @@ def fetch(source, split, n, out, work, seed=0, log=print):
                 continue
             tmp = os.path.join(scratch, f"{split}_{int(r['id'])}_{len(items)}.wav")
             wavfile.write(tmp, audio.SR, (np.clip(y, -1, 1) * 32767).astype(np.int16))
-            gen = GENDER.get(r.get("gender"), "o")
+            gen = GENDER.get(r.get("gender"), "o") if r.get("gender") is not None else guess_gender(y)
             items.append(dict(id=int(r["id"]), uid=f"{split}_{int(r['id'])}_{g}_{len(items)}", split=split, gender=gen, sec=round(sec, 2), text=r.get("transcription", ""),
                               raw=r.get("raw_transcription", ""), tmp=tmp))
             sigs.append(signature(y))
         pos += 1
         log(f"  row group {g} done ({pos - cs['pos']} groups, {len(items)} utterances, {sum(i['sec'] for i in items) / 3600:.2f} h, {time.time() - t0:.0f}s)")
     if not items:
+        if getattr(source, "sequential", False) and cs["pos"] > 0:
+            cs["epoch"] += 1; cs["pos"] = 0
+            _jsave(os.path.join(wd, "cursor.json"), cur)
+            raise SystemExit("the tarball is used up; the cursor was reset to the start, run the fetch again for the next epoch")
         raise SystemExit("nothing fetched")
     valid_pairs = []
     for it, sg in zip(items, sigs):
@@ -252,7 +423,7 @@ def main(argv=None):
     s = sub.add_parser("status"); s.add_argument("--work", default="work")
     a = ap.parse_args(argv)
     if a.cmd == "fetch":
-        fetch(ParquetSource(a.split, os.environ.get("HF_TOKEN") or None, a.parquet), a.split, a.n, a.out, a.work, a.seed)
+        fetch(open_source(a.split, os.environ.get("HF_TOKEN") or None, a.parquet), a.split, a.n, a.out, a.work, a.seed)
     elif a.cmd == "commit":
         commit(a.work, a.minutes_used)
     else:

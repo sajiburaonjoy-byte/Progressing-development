@@ -6,7 +6,7 @@ in a way that makes old checkpoints or caches meaningless."""
 import os
 import shutil
 
-GENERATION = "g5-fleurs"
+GENERATION = "g6-fleursfix"
 MARKER = "GENERATION"
 KEEP = ("fleurs",)
 

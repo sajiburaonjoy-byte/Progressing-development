@@ -81,6 +81,7 @@ jobs:
           python tests/test_musicguard.py
           python tests/test_frontend_and_modules.py
           python tests/test_fleurs.py
+          python tests/test_fleurs_sources.py
 
       - name: restore checkpoint of THIS chain only (never the old ckpt branch)
         run: |
@@ -103,6 +104,8 @@ jobs:
           cat data/roles.json
 
       - name: fetch the next FLEURS shard (Hugging Face google/fleurs, Bengali; many male and female voices)
+        id: fleurs
+        continue-on-error: true
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
@@ -114,6 +117,15 @@ jobs:
             echo "fleurs_utts=0: only your own recordings"
           fi
 
+      - name: say clearly whether FLEURS voices are in this run
+        run: |
+          if [ "${{ steps.fleurs.outcome }}" = "failure" ]; then
+            echo "::warning::FLEURS could not be fetched. This run trains on your own recordings only (speaker2, speaker3). See the fetch step log."
+            rm -rf data/_stream
+          else
+            echo "FLEURS step outcome: ${{ steps.fleurs.outcome }}"
+          fi
+
       - name: train voice-only sound units and render reference-voice samples
         run: |
           START=$(date +%s)
@@ -123,6 +135,13 @@ jobs:
             --minutes "$MINUTES" --K "${{ github.event.inputs.units || '96' }}" \
             --denoise 0 --roles data/roles.json --samples 6 $FRESH_ARG
           echo "ELAPSED_MIN=$(( ($(date +%s) - START) / 60 + 8 ))" >> "$GITHUB_ENV"
+
+      - name: record the FLEURS status in the results
+        if: always()
+        run: |
+          mkdir -p out
+          echo "fleurs fetch step: ${{ steps.fleurs.outcome }}" > out/FLEURS_STATUS.txt
+          ls data/_stream 2>/dev/null >> out/FLEURS_STATUS.txt || echo "no data/_stream folder" >> out/FLEURS_STATUS.txt
 
       - name: move the FLEURS cursor forward (only after training worked)
         run: |

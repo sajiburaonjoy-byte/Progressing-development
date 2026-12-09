@@ -666,7 +666,8 @@ def run_info(a, D, fresh, steps_done):
             sha = ""
     info = {"pipeline_generation": generation.GENERATION, "git_commit": sha or "unknown",
             "fresh_start": bool(fresh), "training_step_at_end_of_this_run": int(steps_done),
-            "train_speakers": list(D.spk), "unseen_speakers": list(D.held_spk), "excluded_folders": sorted(excluded_folders(D)),
+            "train_speakers": list(D.spk), "unseen_speakers": list(D.held_spk),
+            "extra_training_voices_from_fleurs": sorted(x for x in D.spk if x.startswith("fleurs_")), "excluded_folders": sorted(excluded_folders(D)),
             "reference_voices": list(a.reference_speaker or []) + ([a.reference_voice] if isinstance(a.reference_voice, str) else list(a.reference_voice or [])),
             "samples": "out/samples/ (see READ_ME.txt)"}
     os.makedirs(a.out, exist_ok=True)
