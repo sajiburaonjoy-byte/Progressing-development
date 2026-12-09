@@ -9,7 +9,7 @@ import numpy as np
 
 
 class UnitSequenceMemory:
-    def __init__(self, units, context=8, dim=24, hidden=96, seed=17):
+    def __init__(self, units, context=16, dim=32, hidden=192, seed=17):
         self.units = int(units)
         self.context = int(context)
         self.dim = int(dim)

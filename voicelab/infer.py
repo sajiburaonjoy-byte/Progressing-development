@@ -2,7 +2,7 @@
 import argparse
 import json
 import numpy as np
-from . import audio, master as _master, text, vocoder, refvoice
+from . import audio, master as _master, text, vocoder, refvoice, provenance
 from .model import VoiceModel
 
 
@@ -72,4 +72,6 @@ if __name__ == "__main__":
     wav, _, _ = synthesize(m, mean, std, a.text, a.speed, pitch_wav=(ref_wav if m.cfg["style"] else None),
                            base_hz=(rv.median_f0 if rv is not None else None), reference_voice=rv, **kw)
     audio.write_wav(a.out, wav)
+    provenance.stamp(a.out, reference=a.reference_voice, extra={"text": a.text})
     print("wrote", a.out)
+    print(provenance.NOTICE)

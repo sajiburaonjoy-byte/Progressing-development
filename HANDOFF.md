@@ -1,3 +1,19 @@
+# Revision 6 (generation g5-fleurs): FLEURS voices, sentence-level models, evaluation, provenance
+
+Owner decision: use Hugging Face google/fleurs Bengali (many clean male and female voices, the owner has few female recordings). `data/roles.json` -> `extra_train_roots: ["data/_stream"]`: every FLEURS pseudo-speaker (`fleurs_m*`, `fleurs_f*`) is an extra TRAINING voice, never a reference or the unseen voice. Workflow input `fleurs_utts` (default 800) fetches the next shard before training and moves the cursor only after training worked; the cursor (`work/fleurs`) is saved with the checkpoint (branch ckpt-g4). The fetch step needs network and optionally the repository secret `HF_TOKEN`; it was only tested with the offline fake source (tests/test_fleurs.py).
+New modules: `bntext.py` (Bengali numbers/money to spoken words, sentence splitter; used by `text.normalize`), `prosody_net.py` (dilated-convolution model over a whole sentence of sound units: tonic-relative melody, voicing, loudness; used for sample file 13 and reported in `prosody_net_report.json` against the per-unit-average baseline), `evalmetrics.py` (`eval_report.json`: closer to reference than source, envelope-only gender probe on the outputs, melody and loudness correlation with the unseen speaker, music-like share), `provenance.py` (`samples/PROVENANCE.json` hashes + AI-generated notice; `infer` writes a sidecar per file).
+Sequence memory is bigger (context 16, dim 32, hidden 192, 3000 steps) and the first fix to the sequence gap; the report lists seen/unseen next-unit accuracy. Unreadable or empty audio files are skipped instead of stopping a run.
+Honest status: all of this is unit-tested and ran end to end on the real recordings in a short CPU run; none of it is validated by a long run or by listening yet. Mini run (400 encoder steps, 300 prosody steps): prosody net melody correlation on the unseen speaker 0.24 vs 0.16 for the per-unit-average baseline.
+Still missing for text -> speech: a neural waveform generator (the renderer is non-neural, built from the reference recording) and reading (text + speech) training; both are later stages.
+
+# Revision 5: music guard, vocal-tract adjustment (after the first real g4 run)
+
+First real g4 run (fresh start, 334k steps): the reference-voice outputs work; the "radio station" samples came from the UNSEEN speaker's own audio: speaker4's last 7 s are an outro jingle, windows W1/W3 contained it, its bass note was tracked as speaker F0 and its frames were matched as speech.
+Findings in that run: training error plateaued at about 0.27 after ~120k steps; unseen speaker error 0.38 vs 0.27 on seen voices (no-information baseline 0.67); speaker leak 33 %; model-predicted melody correlates 0.06-0.10 with the real melody on clean speech windows.
+Changes: `voicelab/musicguard.py` (sustained-partial detector, music stretches >= 1.5 s) is applied to (a) every training/validation window (>10 % music frames: dropped), (b) the reference bank (those frames cannot be selected, their pitch marks are not used) and (c) reference-clip choice. Logged as "music guard: <speaker>: x %".
+File 12 now adjusts the unseen speaker's sounds to the reference voice's vocal-tract size from the two median pitches (`refvoice.warp_from_pitch`, exponent 0.35, clipped 0.85-1.25); file 14 is the same without the adjustment, for A/B listening. A long-term-spectrum estimator was tried and rejected (it follows the microphone colour).
+Recommendation after this revision: more clean speakers (at least 4-6, both genders) before another long run; more minutes on the same two speakers will not help (plateau).
+
 # Revision 4: fresh start guaranteed, nothing old can be resumed
 
 `voicelab/generation.py` (generation `g4-refvoice`): checkpoint and cache names contain the generation; `stage1` deletes everything in `work/` that was written by another generation (or by none) before training, and `--fresh` forces a clean start.

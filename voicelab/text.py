@@ -29,7 +29,9 @@ PAD, UNK, SIL = 0, 1, 2
 
 
 def normalize(s: str) -> str:
+    from .bntext import normalize_text
     s = unicodedata.normalize("NFC", s)
+    s = normalize_text(s)
     s = s.replace("\u200b", "").replace("\ufeff", "")
     s = re.sub(r"\s+", " ", s)
     return s.strip()

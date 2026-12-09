@@ -24,4 +24,6 @@ jobs:
           python tests/test_refvoice.py
           python tests/test_generation.py
           python tests/test_roles.py
+          python tests/test_musicguard.py
+          python tests/test_frontend_and_modules.py
           python tests/test_separator.py

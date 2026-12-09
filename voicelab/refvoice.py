@@ -9,7 +9,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d, uniform_filter1d
 from scipy.signal import butter, sosfiltfilt
 
-from . import audio, pitch, psola, vocoder
+from . import audio, pitch, psola, vocoder, musicguard
 
 MIN_SECONDS = 20.0
 _HIGHPASS = butter(4, 75.0, "highpass", fs=audio.SR, output="sos")
@@ -27,6 +27,34 @@ def reference_envelope(lm):
     act, off = _activity(lm)
     base = np.median(lm[act], axis=0) if act.any() else np.median(lm, axis=0)
     return (base + off).astype(np.float32)
+
+
+def _mel_centres(n_mels):
+    return audio._m2h(np.linspace(audio._h2m(audio.FMIN), audio._h2m(audio.FMAX), n_mels + 2))[1:-1]
+
+
+def warp_matrix(n_mels, alpha):
+    """Frequency warp on the mel axis: content at frequency f moves to f * alpha (alpha > 1 = shorter vocal tract)."""
+    hz = _mel_centres(n_mels)
+    pos = np.interp(hz / alpha, hz, np.arange(n_mels))
+    lo = np.clip(np.floor(pos).astype(int), 0, n_mels - 2)
+    frac = np.clip(pos - lo, 0.0, 1.0)
+    W = np.zeros((n_mels, n_mels))
+    W[np.arange(n_mels), lo] = 1.0 - frac
+    W[np.arange(n_mels), lo + 1] += frac
+    return W
+
+
+def warp_log_mel(x, alpha):
+    x = np.asarray(x, np.float64)
+    return x @ warp_matrix(x.shape[-1], alpha).T
+
+
+def warp_from_pitch(reference_f0, source_f0, exponent=0.35, lo=0.85, hi=1.25):
+    """Vocal-tract factor from the two speakers' median pitch (formants move with pitch across speakers roughly as
+    ratio**0.35: male 148 Hz -> female 232 Hz gives about 1.17). A long-term-spectrum estimate was tried and rejected:
+    it follows the microphone's colour, not the vocal tract (it gave 1.16 for a male reference and 1.04 for a female one)."""
+    return float(np.clip((float(reference_f0) / max(float(source_f0), 1.0)) ** exponent, lo, hi))
 
 
 def descriptor(x, keep=20, sigma=0.8):
@@ -57,6 +85,10 @@ class ReferenceVoice:
         t, f, _ = pitch.track_f0(y, audio.SR, step=0.01)
         self.marks, self.periods, self.mark_voiced = psola.pitch_marks(y, audio.SR, t, f)
         self.level = lm.mean(1)
+        self.bad = musicguard.music_frame_mask(y, self.frames)
+        keep_marks = ~self.bad[np.minimum(self.marks // audio.HOP, self.frames - 1)]
+        if keep_marks.sum() > 0.5 * len(self.marks) and not keep_marks.all():
+            self.marks, self.periods, self.mark_voiced = self.marks[keep_marks], self.periods[keep_marks], self.mark_voiced[keep_marks]
         self.lm = lm
         self.tilt_passes = 2
 
@@ -73,6 +105,7 @@ class ReferenceVoice:
         n = len(T)
         d2 = (np.sum(T ** 2, 1)[:, None] + np.sum(self.desc ** 2, 1)[None, :] - 2.0 * T @ self.desc.T)
         d2 = np.maximum(d2, 0.0) / T.shape[1]
+        d2[:, self.bad] += 1e3
         if voicing is not None:
             voiced_t = np.asarray(voicing, np.float64)[:n] > 0.5
             voiced_t = np.pad(voiced_t, (0, n - len(voiced_t)))
@@ -149,6 +182,11 @@ class ReferenceVoice:
         for _ in range(self.tilt_passes):
             out = vocoder._shape_correction(out, target, keep=10, limit=2.0)
         return out
+
+    def warp_content(self, content, alpha):
+        """Move a speaker-neutral content descriptor (standardised mel) to this voice's vocal-tract scale."""
+        neutral = np.asarray(content, np.float64) * self.std + self.mean
+        return (warp_log_mel(neutral, alpha) - self.mean) / self.std
 
     def contour_from_source(self, source_f0, gravity=0.30, gain=0.9):
         """V6 rule: the source's melody in semitones from ITS tonic, applied around this voice's register."""

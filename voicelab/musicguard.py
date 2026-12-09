@@ -1,43 +1,60 @@
-"""Music-bleed detector for 'clean speech' recordings (NumPy only, no trained classifier).
+"""Music/instrument detector for recordings that are supposed to be clean speech (NumPy only).
 
-Speech harmonics glide; music notes, chords and drones keep fixed spectral peaks for more than half a second, and music
-also leaves tonal energy in the speaker's pauses. Both are measured per window. Windows that look like speech + music are
-flagged so they can be left out of training, of reference clips and of listening samples, whatever the folder is called."""
+Why it exists: a speaker recording can still hold stretches of background music or an outro jingle. Such a stretch
+has partials that stay at the same frequency for seconds (speech harmonics glide), and the pitch tracker happily
+reports the bass note as a speaker's F0. If those frames are used as 'speech' they ruin the tone transfer and the
+sound selection (the radio-station garble heard in the listening samples).
+
+music_frame_mask(y) -> True for every STFT frame inside a music-like stretch of at least MIN_SECONDS.
+Calibrated on real data: speech windows 0.10-0.13 line structure, the 7 s outro jingle of speaker4 0.31-0.41."""
 import numpy as np
-from scipy.ndimage import uniform_filter1d, median_filter
+from scipy.ndimage import uniform_filter1d, median_filter, binary_dilation
 
 from . import audio
 
-WINDOW_S = 2.0
-HOLD_FRAMES = 38
+THRESHOLD = 0.22
+MIN_SECONDS = 1.5
+GAP_SECONDS = 0.3
+DILATE_SECONDS = 0.25
+_FPS = audio.SR / audio.HOP
 
 
-def tonal_sustain(y):
-    """Per-frame count of spectral peaks (100 Hz - 4 kHz) that stay in place for about 0.6 s."""
+def line_structure(y):
+    """Per STFT frame: how strongly the half-second average spectrum shows fixed-frequency lines (sustained partials)."""
     S = np.abs(audio.stft(np.asarray(y, np.float64))) + 1e-9
-    lo, hi = int(100 / (audio.SR / audio.N_FFT)), int(4000 / (audio.SR / audio.N_FFT))
+    lo, hi = int(150 / (audio.SR / audio.N_FFT)), int(5000 / (audio.SR / audio.N_FFT))
     L = np.log(S[:, lo:hi])
-    local = median_filter(L, size=(1, 17), mode="nearest")
-    peak = (L > np.roll(L, 1, 1)) & (L > np.roll(L, -1, 1)) & (L - local > 1.6)
-    held = uniform_filter1d(peak.astype(np.float32), HOLD_FRAMES, axis=0, mode="nearest") > 0.85
-    return held.sum(1).astype(np.float64), S
+    averaged = uniform_filter1d(L, 32, axis=0, mode="nearest")
+    base = median_filter(averaged, size=(1, 25), mode="nearest")
+    return np.maximum(averaged - base, 0.0).mean(1)
 
 
-def pause_tonality(S, frame_energy, pct=15):
-    """Peakiness of the spectrum in the quietest frames: a steady noise floor is flat, a music bleed is not."""
-    quiet = frame_energy <= np.percentile(frame_energy, pct)
-    if quiet.sum() < 5:
-        return 0.0
-    L = np.log(S[quiet][:, 6:260])
-    return float(np.mean(L.max(1) - np.median(L, 1)))
+def _runs(flag, min_len):
+    out, start = [], None
+    for i, f in enumerate(list(flag) + [False]):
+        if f and start is None:
+            start = i
+        if not f and start is not None:
+            if i - start >= min_len:
+                out.append((start, i))
+            start = None
+    return out
 
 
-def window_scores(y, window_s=WINDOW_S):
-    """Returns per-window arrays (sustained tones, pause peakiness)."""
-    sustain, S = tonal_sustain(y)
-    energy = np.log(np.sum(S ** 2, 1))
-    w = int(round(window_s * audio.SR / audio.HOP))
-    n = max(1, len(sustain) // w)
-    s = np.array([sustain[i * w:(i + 1) * w].mean() for i in range(n)])
-    p = np.array([pause_tonality(S[i * w:(i + 1) * w], energy[i * w:(i + 1) * w]) for i in range(n)])
-    return s, p
+def music_frame_mask(y, n_frames=None, threshold=THRESHOLD):
+    ls = line_structure(y)
+    n = len(ls) if n_frames is None else int(n_frames)
+    flag = ls > threshold
+    gap = int(GAP_SECONDS * _FPS)
+    if gap > 0 and flag.any():
+        flag = binary_dilation(flag, np.ones(gap + 1, bool))
+        flag = ~binary_dilation(~flag, np.ones(gap + 1, bool))
+    mask = np.zeros(len(ls), bool)
+    for a, b in _runs(flag, int(MIN_SECONDS * _FPS)):
+        mask[a:b] = True
+    d = int(DILATE_SECONDS * _FPS)
+    if d > 0 and mask.any():
+        mask = binary_dilation(mask, np.ones(2 * d + 1, bool))
+    if len(mask) < n:
+        mask = np.pad(mask, (0, n - len(mask)))
+    return mask[:n]

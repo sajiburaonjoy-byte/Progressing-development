@@ -11,6 +11,9 @@ on:
       units:
         description: "number of sound units; keep unchanged when continuing this voice-only model"
         default: "96"
+      fleurs_utts:
+        description: "Hugging Face google/fleurs Bengali utterances added to training in THIS run (many clean male/female voices). 0 = only your own recordings"
+        default: "800"
       fresh_start:
         description: "true = train from scratch and ignore every old checkpoint (first run of a chain). The chained next rounds set this to false by themselves"
         default: "true"
@@ -75,6 +78,9 @@ jobs:
           python tests/test_refvoice.py
           python tests/test_generation.py
           python tests/test_roles.py
+          python tests/test_musicguard.py
+          python tests/test_frontend_and_modules.py
+          python tests/test_fleurs.py
 
       - name: restore checkpoint of THIS chain only (never the old ckpt branch)
         run: |
@@ -96,6 +102,18 @@ jobs:
           echo "commit: $GITHUB_SHA"
           cat data/roles.json
 
+      - name: fetch the next FLEURS shard (Hugging Face google/fleurs, Bengali; many male and female voices)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          N="${{ github.event.inputs.fleurs_utts || '800' }}"
+          if [ "$N" -gt 0 ]; then
+            python -m voicelab.fleurs fetch --split train --n "$N" --out data/_stream --work work
+            ls data/_stream
+          else
+            echo "fleurs_utts=0: only your own recordings"
+          fi
+
       - name: train voice-only sound units and render reference-voice samples
         run: |
           START=$(date +%s)
@@ -106,12 +124,17 @@ jobs:
             --denoise 0 --roles data/roles.json --samples 6 $FRESH_ARG
           echo "ELAPSED_MIN=$(( ($(date +%s) - START) / 60 + 8 ))" >> "$GITHUB_ENV"
 
+      - name: move the FLEURS cursor forward (only after training worked)
+        run: |
+          if [ -f work/fleurs/pending.json ]; then python -m voicelab.fleurs commit --work work --minutes-used "${ELAPSED_MIN:-0}"; fi
+
       - name: save voice-only checkpoint (model and speaker split - no audio)
         if: always()
         run: |
           if [ -d work/ckpt ]; then
             rm -rf /tmp/ck && mkdir /tmp/ck
             cp -r work/ckpt work/state.json /tmp/ck/
+            if [ -d work/fleurs ]; then cp -r work/fleurs /tmp/ck/; fi
             du -sh /tmp/ck
             cd /tmp/ck
             git init -q -b ckpt
@@ -140,7 +163,7 @@ jobs:
           echo "estimated minutes used so far: $USED of $BUDGET"
           if python3 -c "import sys;sys.exit(0 if float('$USED') + $MINUTES + 12 <= float('$BUDGET') else 1)"; then
             gh workflow run train.yml --ref "${{ github.ref_name }}" -f minutes="$MINUTES" -f rounds="$((ROUNDS - 1))" -f budget="$BUDGET" \
-              -f units="${{ github.event.inputs.units || '96' }}" -f fresh_start=false -f used="$USED"
+              -f units="${{ github.event.inputs.units || '96' }}" -f fleurs_utts="${{ github.event.inputs.fleurs_utts || '800' }}" -f fresh_start=false -f used="$USED"
             echo "next round started"
           else
             echo "budget reached - chain stops here"

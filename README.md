@@ -146,3 +146,18 @@ signed number of semitones from Sa. Sargam names are descriptive labels only; pi
       --roles data/roles.json
 
 Read `out/EXPERIMENT_ROLES.txt`, `out/samples/READ_ME.txt` and `out/tone_report.json` first.
+
+## Modules (voice cloning without keeping any voice)
+
+| module | file | status |
+|---|---|---|
+| content units (speaker-neutral sounds) | `unitlab.py`, `stage1.py` | trained; speaker leak is measured every run |
+| sentence-level sequence memory | `unit_memory.py` | trained; seen/unseen accuracy in `unit_memory_report.json` |
+| tone / style model (melody from Sa, loudness) | `prosody_net.py`, `prosody_memory.py` | trained in stage 1 |
+| reference voice (identity comes only from the reference recording) | `refvoice.py`, `prosody_music.py`, `psola.py`, `pitch.py` | non-neural renderer |
+| music/instrument guard | `musicguard.py` | used for training windows, reference bank, samples |
+| Bengali text front-end, sentences | `bntext.py`, `text.py` | for the reading stage |
+| objective evaluation | `evalmetrics.py` | `out/eval_report.json` |
+| provenance / disclosure | `provenance.py` | `samples/PROVENANCE.json` |
+| neural waveform generator | - | missing (needs GPU-scale training); later |
+| reading (text + speech) | `model.py`, `train.py`, `align.py` | after stage 1 succeeds |

@@ -14,10 +14,11 @@ import os
 import time
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, uniform_filter1d
-from . import audio, master, nn, preprocess, vocoder, refvoice
+from . import audio, master, nn, preprocess, vocoder, refvoice, musicguard
 from .unitlab import UnitAE
 from . import sound_prior, unit_memory, unit_analysis, prosody_memory, generation
 from . import roles as roles_mod
+from . import prosody_net, evalmetrics, provenance
 
 T = 128
 STEP = 16
@@ -85,6 +86,22 @@ def cleaned(path, denoise):
         return y, None
     c, used = preprocess.denoise_long(y, denoise)
     return c, (preprocess.level_stats(y), preprocess.level_stats(c), max(used))
+
+
+def load_music_mask(path, cache, n_frames):
+    """Frames of a recording that are music-like (sustained partials for >= 1.5 s); cached per file and generation."""
+    st = os.stat(path)
+    key = hashlib.md5(f"{generation.GENERATION}|musicmask-v1|{path}|{st.st_size}".encode()).hexdigest()
+    os.makedirs(cache, exist_ok=True)
+    f = os.path.join(cache, f"music_{key}.npy")
+    if os.path.exists(f):
+        mask = np.load(f)
+    else:
+        mask = musicguard.music_frame_mask(preprocess.load_any(path))
+        np.save(f, mask)
+    if len(mask) < n_frames:
+        mask = np.pad(mask, (0, n_frames - len(mask)))
+    return mask[:n_frames]
 
 
 def load_file(path, cache, denoise=1.0):
@@ -179,14 +196,29 @@ class Data:
         self.held_spk = [s for s in spk_all if s in st["held"]]
         self.spk = [s for s in spk_all if s in st["train"]]
         self.files, self.mels, self.offs, self.spec_means = [], [], [], []
+        self.music = []
+        self.music_frames = {}
         win = {"train": [], "seen": [], "unseen": []}
         t0 = time.time()
         self.dn = []
-        for fi, (s, p) in enumerate(files):
-            dn = file_denoise(p, denoise); self.dn.append(dn)
-            lm, act, off, q = load_file(p, os.path.join(work, "cache"), dn)
+        for (s, p) in files:
+            dn = file_denoise(p, denoise)
+            try:
+                lm, act, off, q = load_file(p, os.path.join(work, "cache"), dn)
+            except ValueError as error:
+                log(f"skipping unreadable or empty audio {p}: {error}")
+                continue
+            if len(lm) <= T:
+                log(f"skipping audio shorter than one window: {p}")
+                continue
+            self.dn.append(dn)
+            fi = len(self.files)
             self.quality.setdefault(s, []).append(q)
             self.files.append((s, p)); self.mels.append(lm); self.offs.append(off)
+            mmask = load_music_mask(p, os.path.join(work, "cache"), len(lm))
+            self.music.append(mmask)
+            tot = self.music_frames.setdefault(s, [0, 0]); tot[0] += int(mmask.sum()); tot[1] += len(mmask)
+            mck = np.concatenate([[0], np.cumsum(mmask)])
             if self.mixed is not None:
                 mm = load_mixed(p, os.path.join(work, "cache"), dn, mfiles, music_snr, efiles)
                 self.mixed.append(mm[:len(lm)] if len(mm) >= len(lm) else np.concatenate([mm, np.repeat(mm[-1:], len(lm) - len(mm), 0)]))
@@ -201,6 +233,8 @@ class Data:
             for a in range(0, len(lm) - T, STEP):
                 if (ck[a + T] - ck[a]) / T < 0.5:
                     continue
+                if (mck[a + T] - mck[a]) / T > 0.10:
+                    continue
                 if s in self.held_spk:
                     win["unseen"].append((fi, a)); continue
                 h0, h1 = held_blk(a // BLOCK), held_blk((a + T) // BLOCK)
@@ -209,6 +243,8 @@ class Data:
                 elif h0 and h1:
                     win["seen"].append((fi, a))
         self.win = {k: np.array(v, dtype=np.int64).reshape(-1, 2) for k, v in win.items()}
+        for sp_name, (mf, tf) in sorted(self.music_frames.items()):
+            log(f"music guard: {sp_name}: {100 * mf / max(tf, 1):.1f}% of the frames are music-like and are never used as speech windows")
         hrs = sum(len(m) for m in self.mels) * audio.HOP / audio.SR / 3600
         log(f"audio: {len(files)} files, {hrs:.2f} h, speakers {len(spk_all)} (held-out speakers: {self.held_spk or 'none'}); "
             f"windows train {len(self.win['train'])}, held seen-voice {len(self.win['seen'])}, held unseen-voice {len(self.win['unseen'])} "
@@ -402,15 +438,16 @@ def reference_voice_profile(path):
 
 
 def _best_voiced_window(y, seconds):
-    """Start sample of the most continuously voiced stretch of y that is `seconds` long (for the PSOLA carrier)."""
+    """Start sample of the most continuously voiced, music-free stretch of y that is `seconds` long."""
     n = int(seconds * audio.SR)
     if len(y) <= n:
         return 0
     f0, _ = vocoder.frame_prosody(y)
+    music = musicguard.music_frame_mask(y, len(f0))
     width = max(1, int(round(seconds / vocoder.FRAME_STEP)))
-    best, best_i = -1.0, 0
+    best, best_i = -1e9, 0
     for i in range(0, max(1, len(f0) - width), 6):
-        score = float(np.mean(f0[i:i + width] > 0))
+        score = float(np.mean(f0[i:i + width] > 0)) - 3.0 * float(np.mean(music[i:i + width]))
         if score > best:
             best, best_i = score, i
     return min(int(best_i * audio.HOP), len(y) - n)
@@ -454,6 +491,9 @@ Every file starts with the unseen speaker's window it belongs to: unseenW1, unse
   *_R-<name>_12_unseen_words_in_reference_voice
         The unseen speaker's own words/sounds (as heard by the trained model) spoken with the reference voice's real recorded
         samples, with the unseen speaker's melody.
+  *_R-<name>_14_same_as_12_without_vocal_tract_warp
+        Same as 12 but the unseen speaker's sounds are NOT adjusted to the reference voice's vocal-tract size. Listen to 12 and 14
+        to hear what the adjustment (male -> female formant shift, from the two median pitches) does; sample_quality.json has the factor used.
   *_R-<name>_13_unseen_words_tone_predicted_by_model
         Same as 12, but the melody is the one the TRAINED MODEL predicts from the sounds alone (tonic-relative unit pitch
         learned on the training speakers). tone_report.json says how close that is to the real melody.
@@ -461,7 +501,7 @@ Nothing else is in this folder unless --extra-samples was used (then files named
 source speaker's own voice, and sequences the model invented without any input)."""
 
 
-def samples(m, D, mean, std, out, n=3, L=250, reference_voice=None, prior=None, memory=None, prosody=None, extra=False):
+def samples(m, D, mean, std, out, n=3, L=250, reference_voice=None, prior=None, memory=None, prosody=None, extra=False, pnet=None):
     """Listening samples for the experiment: the unseen speaker's tone/style applied through reference voice(s).
 
     No Griffin-Lim, no music/situation audio. Output voice = the reference voice's REAL recorded samples (refvoice.py)."""
@@ -484,6 +524,13 @@ def samples(m, D, mean, std, out, n=3, L=250, reference_voice=None, prior=None, 
     quality = {}
 
     def learned_tone(unit_ids, n_frames):
+        if pnet is not None:
+            pst, pvo, _ = pnet.predict(np.asarray(unit_ids, np.int64))
+            st = np.repeat(pst, unit_duration)[:n_frames]
+            vo = np.repeat(pvo, unit_duration)[:n_frames]
+            if len(st) < n_frames:
+                st = np.pad(st, (0, n_frames - len(st)), mode="edge"); vo = np.pad(vo, (0, n_frames - len(vo)), mode="edge")
+            return gaussian_filter1d(st, 2.0, mode="nearest"), gaussian_filter1d(vo, 1.0, mode="nearest")
         frame_ids = np.repeat(unit_ids, unit_duration)[:n_frames]
         if len(frame_ids) < n_frames:
             frame_ids = np.pad(frame_ids, (0, n_frames - len(frame_ids)), mode="edge")
@@ -515,7 +562,7 @@ def samples(m, D, mean, std, out, n=3, L=250, reference_voice=None, prior=None, 
             tag = f"{g}W{done + 1}_{D.files[fi][0]}"
             outputs = [("00_unseen_original" if g == "unseen" else "00_source_original", raw)]
             st_real, tonic = vocoder.semitone_contour(src_f0) if (src_f0 > 0).sum() >= 10 else (None, None)
-            st_model, vo_model = learned_tone(ids, len(content)) if (prosody is not None and st_real is not None) else (None, None)
+            st_model, vo_model = learned_tone(ids, len(content)) if ((prosody is not None or pnet is not None) and st_real is not None) else (None, None)
             if st_model is not None:
                 both = (~np.isnan(st_real)) & (vo_model > 0.5)
                 if both.sum() > 10 and np.std(st_real[both]) > 0 and np.std(st_model[both]) > 0:
@@ -533,15 +580,20 @@ def samples(m, D, mean, std, out, n=3, L=250, reference_voice=None, prior=None, 
                     except ValueError:
                         pass
                     real_f0 = rv.contour_from_source(src_f0)
-                    w12 = rv.render(content, real_f0, src_voicing)
+                    alpha = refvoice.warp_from_pitch(rv.median_f0, tonic)
+                    w12 = rv.render(rv.warp_content(content, alpha), real_f0, src_voicing)
+                    dist12 = float(rv.last_selection_distance)
                     outputs.append((f"R-{label}_12_unseen_words_in_reference_voice", w12))
-                    quality[f"{tag}_R-{label}_12"] = {"selection_distance": round(float(rv.last_selection_distance), 4),
+                    outputs.append((f"R-{label}_14_same_as_12_without_vocal_tract_warp", rv.render(content, real_f0, src_voicing)))
+                    quality[f"{tag}_R-{label}_12"] = {"selection_distance": round(dist12, 4),
+                                                      "selection_distance_without_warp": round(float(rv.last_selection_distance), 4),
+                                                      "vocal_tract_warp_alpha": round(alpha, 3),
                                                       "reference_seconds": round(float(rv.seconds), 1)}
                     if st_model is not None:
                         base = 2.0 ** (0.7 * np.log2(rv.median_f0) + 0.3 * np.log2(tonic))
                         model_f0 = vocoder.contour_to_f0(st_model, base, gain=0.9)
                         model_f0 = np.where(vo_model > 0.5, model_f0, 0.0)
-                        outputs.append((f"R-{label}_13_unseen_words_tone_predicted_by_model", rv.render(content, model_f0, src_voicing)))
+                        outputs.append((f"R-{label}_13_unseen_words_tone_predicted_by_model", rv.render(rv.warp_content(content, alpha), model_f0, src_voicing)))
             if not refs:
                 own_env = D.spec_means[fi] + D.offs[fi]
                 own_mel = audio.smooth_log_mel(content * std + mean + own_env[None, :], sigma=0.55)
@@ -625,6 +677,31 @@ def run_info(a, D, fresh, steps_done):
     print("=" * 72)
 
 
+def train_prosody_net(m, D, mean, std, a):
+    """Sentence-level melody model on the learned units, trained on the training voices only, tested on seen and unseen voices."""
+    z = np.load(os.path.join(a.out, "prosody_memory.npz"))
+    tonics = {n: float(t) for n, t in zip(D.spk, z["speaker_tonic_hz"]) if t > 0}
+    tr = prosody_net.collect(m, D, mean, std, tonics, "train", max_windows=3000)
+    if tr is None:
+        return None, {"status": "no training windows"}
+    net = prosody_net.ProsodyNet(a.K)
+    rep = {"training_windows": int(len(tr[0]))}
+    rep.update(net.fit(*tr, steps=a.prosody_steps))
+    mem_semitones = np.asarray(z["unit_tonic_relative_semitones"], np.float64)
+    for g in ("seen", "unseen"):
+        d = prosody_net.collect(m, D, mean, std, tonics, g, max_windows=800)
+        if d is None:
+            continue
+        rep[f"validation_{g}"] = net.evaluate(*d)
+        base = mem_semitones[d[0]]
+        mask = d[2] > 0.5
+        rep[f"validation_{g}"]["per_unit_average_baseline_correlation"] = float(np.corrcoef(base[mask], d[1][mask])[0, 1]) if mask.sum() > 20 and base[mask].std() > 0 else None
+    net.save(os.path.join(a.work, "ckpt", f"prosody_net_{generation.GENERATION}.npz"))
+    json.dump(rep, open(os.path.join(a.out, "prosody_net_report.json"), "w"), indent=2)
+    print("prosody net:", json.dumps(rep))
+    return net, rep
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--audio", nargs="+", default=["data/audio"], help="one or more audio folders"); ap.add_argument("--work", default="work"); ap.add_argument("--out", default="out")
@@ -642,8 +719,9 @@ def main(argv=None):
     ap.add_argument("--roles", help="data/roles.json: who trains, who is unseen, which voices are references, which folders are not speakers")
     ap.add_argument("--fresh", action="store_true", help="delete every old checkpoint/cache in --work and train from scratch (checkpoints of another pipeline generation are always deleted)")
     ap.add_argument("--extra-samples", action="store_true", help="also write extra_* files: model repeat in source voice and sequences the model invents without input")
-    ap.add_argument("--memory-steps", type=int, default=1200, help="CPU neural acoustic-unit sequence-memory training steps")
-    ap.add_argument("--memory-context", type=int, default=8, help="number of previous acoustic units used by the sequence memory")
+    ap.add_argument("--prosody-steps", type=int, default=1500, help="neural prosody model (sentence-level tonic-relative melody) training steps")
+    ap.add_argument("--memory-steps", type=int, default=3000, help="CPU neural acoustic-unit sequence-memory training steps")
+    ap.add_argument("--memory-context", type=int, default=16, help="number of previous acoustic units used by the sequence memory")
     ap.add_argument("--music-prob", type=float, default=0.0); ap.add_argument("--music-snr", nargs=2, type=float, default=[3.0, 25.0])
     a = ap.parse_args(argv)
     t_start = time.time()
@@ -653,7 +731,12 @@ def main(argv=None):
     roles = None
     if a.roles:
         roles = roles_mod.load(a.roles)
-        a.train_speakers = a.train_speakers or roles["train"]
+        extra = roles_mod.extra_speakers(roles)
+        a.audio = list(a.audio) if not isinstance(a.audio, str) else [a.audio]
+        for root in roles["extra_train_roots"]:
+            if os.path.isdir(root) and root not in a.audio:
+                a.audio.append(root)
+        a.train_speakers = (a.train_speakers or roles["train"]) + extra
         a.held_out_speakers = a.held_out_speakers or roles["unseen"]
         a.reference_speaker = a.reference_speaker or roles["reference"]
         roles_mod.check_audio(roles, a.audio if isinstance(a.audio, str) else a.audio[0])
@@ -678,6 +761,13 @@ def main(argv=None):
     # per-speaker unit distributions and transition counts. Held-out speakers are excluded.
     acoustic_report = unit_analysis.analyze_units(m, D, mean, std, a.out)
     prosody_report = prosody_memory.build_prosody_memory(m, D, mean, std, a.out)
+    try:
+        pnet, _ = train_prosody_net(m, D, mean, std, a)
+    except Exception:
+        import traceback
+        pnet = None
+        open(os.path.join(a.out, "PROSODY_NET_FAILED.txt"), "w").write(traceback.format_exc())
+        print("prosody net failed (the run goes on without it): see out/PROSODY_NET_FAILED.txt")
     sequences = unit_memory.collect_sequences(m, D, mean, std, group="train")
     memory = unit_memory.UnitSequenceMemory(a.K, context=a.memory_context)
     memory_report = memory.initialize_from_similarity(
@@ -699,7 +789,15 @@ def main(argv=None):
     refs_list += reference_clips(D, a.reference_speaker, a.out)
     prosody = prosody_memory.load_prosody_memory(os.path.join(a.out, "prosody_memory.npz"))
     try:
-        samples(m, D, mean, std, a.out, a.samples, reference_voice=refs_list, prior=prior, memory=memory, prosody=prosody, extra=a.extra_samples)
+        samples(m, D, mean, std, a.out, a.samples, reference_voice=refs_list, prior=prior, memory=memory, prosody=prosody, extra=a.extra_samples, pnet=pnet)
+        refs_map = {_label(p): p for p in refs_list}
+        genders = (roles or {}).get("genders", {})
+        try:
+            evalmetrics.evaluate_samples(os.path.join(a.out, "samples"), refs_map, genders, os.path.join(a.out, "eval_report.json"))
+        except Exception:
+            import traceback
+            open(os.path.join(a.out, "EVAL_FAILED.txt"), "w").write(traceback.format_exc())
+        provenance.write_manifest(os.path.join(a.out, "samples"), references=refs_map)
     except Exception:
         import traceback
         msg = traceback.format_exc()

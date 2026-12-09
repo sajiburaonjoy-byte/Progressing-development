@@ -15,5 +15,13 @@
     "speaker5",
     "speaker6"
   ],
-  "note": "3 clean speakers: speaker2 (female) and speaker3 (male) train and are the reference voices; speaker4 (male) is never trained on. speaker1, speaker5, speaker6 are not speakers here (music/effects mixed or edited). Change this file only."
+  "note": "3 clean speakers: speaker2 (female) and speaker3 (male) train and are the reference voices; speaker4 (male) is never trained on. speaker1, speaker5, speaker6 are not speakers here (music/effects mixed or edited). Change this file only. data/_stream (Hugging Face google/fleurs Bengali shard, many clean male and female voices) is fetched by the workflow and trains the model as extra voices; they are never references or unseen.",
+  "extra_train_roots": [
+    "data/_stream"
+  ],
+  "genders": {
+    "speaker2": "f",
+    "speaker3": "m",
+    "speaker4": "m"
+  }
 }
