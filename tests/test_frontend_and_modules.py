@@ -31,6 +31,38 @@ def test_prosody_net_learns_sentence_context_melody():
     print("prosody net learns context melody (corr %.2f) and reloads exactly: True" % ev["melody_correlation"])
 
 
+def test_style_reference_lets_the_prosody_net_match_a_speaker_s_range():
+    r = np.random.default_rng(1); K, n, N = 16, 40, 800
+    ids = r.integers(0, K, (N, n)); base = np.sin(ids * 0.9) * 2
+    spk = r.integers(0, 2, N); scale = np.where(spk == 0, 0.4, 2.2)[:, None]
+    st = base * scale + 0.1 * r.normal(size=(N, n)); vo = np.ones((N, n)); en = np.zeros((N, n))
+    style = np.stack([prosody_net.style_vector(ids[i], st[i], vo[i], en[i]) for i in range(N)])
+    tr, te = slice(0, 600), slice(600, N)
+    plain = prosody_net.ProsodyNet(K); plain.fit(ids[tr], st[tr], vo[tr], en[tr], steps=500, log=lambda *a: None)
+    styled = prosody_net.ProsodyNet(K, style_dim=prosody_net.STYLE_DIM); styled.fit(ids[tr], st[tr], vo[tr], en[tr], style[tr], steps=500, log=lambda *a: None)
+    a = plain.evaluate(ids[te], st[te], vo[te], en[te]); b = styled.evaluate(ids[te], st[te], vo[te], en[te], style[te])
+    assert b["melody_abs_error_semitones"] < 0.6 * a["melody_abs_error_semitones"], (a, b)
+    print("a style reference cuts the melody error from %.2f to %.2f semitones when speakers differ in range: True" % (a["melody_abs_error_semitones"], b["melody_abs_error_semitones"]))
+
+
+def test_pause_net_learns_where_a_speaker_breaks():
+    from voicelab import pause_net
+    r = np.random.default_rng(2); K, n, N = 12, 30, 700
+    ids = r.integers(0, K, (N, n))
+    style = np.stack([r.normal(size=6) for _ in range(N)])
+    brk = (np.isin(ids, [2, 5]) & (r.random((N, n)) < 0.9)).astype(float)
+    dur = np.where(brk > 0, np.log(0.2 + 0.1 * (ids == 5)), 0.0)
+    d = {"ids": ids, "brk": brk, "dur": dur, "valid": np.ones((N, n)), "style": style}
+    net = pause_net.PauseNet(K)
+    net.fit({k: v[:550] for k, v in d.items()}, steps=500, log=lambda *a: None)
+    ev = net.evaluate({k: v[550:] for k, v in d.items()})
+    assert ev["f1"] > 0.8 and ev["f1"] > 3 * ev["chance_f1_at_same_rate"], ev
+    with tempfile.TemporaryDirectory() as t:
+        net.save(os.path.join(t, "p.npz")); again = pause_net.PauseNet.load(os.path.join(t, "p.npz"))
+        assert np.allclose(net.predict(ids[0], style[0])[0], again.predict(ids[0], style[0])[0]) and abs(net.threshold - again.threshold) < 1e-9
+    print("pause net finds the breaks (F1 %.2f, chance %.2f) and reloads exactly: True" % (ev["f1"], ev["chance_f1_at_same_rate"]))
+
+
 def _voice(f0, formants, seconds=24, seed=0):
     r = np.random.default_rng(seed); sr = audio.SR; t = np.arange(int(seconds * sr)) / sr
     f = f0 * (1 + 0.1 * np.sin(2 * np.pi * 0.7 * t)); ph = 2 * np.pi * np.cumsum(f) / sr
@@ -76,6 +108,8 @@ def test_extra_training_roots_are_found():
 if __name__ == "__main__":
     test_numbers_money_and_sentences_are_spoken_words()
     test_prosody_net_learns_sentence_context_melody()
+    test_style_reference_lets_the_prosody_net_match_a_speaker_s_range()
+    test_pause_net_learns_where_a_speaker_breaks()
     test_evaluation_harness_and_provenance()
     test_extra_training_roots_are_found()
     print("MODULE TESTS PASSED")

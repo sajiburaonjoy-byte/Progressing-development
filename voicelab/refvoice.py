@@ -85,6 +85,8 @@ class ReferenceVoice:
         t, f, _ = pitch.track_f0(y, audio.SR, step=0.01)
         self.marks, self.periods, self.mark_voiced = psola.pitch_marks(y, audio.SR, t, f)
         self.level = lm.mean(1)
+        step = np.sqrt(((self.desc[1:] - self.desc[:-1]) ** 2).mean(1))
+        self.join_norm = float(3.0 * np.median(step)) + 1e-6
         self.bad = musicguard.music_frame_mask(y, self.frames)
         keep_marks = ~self.bad[np.minimum(self.marks // audio.HOP, self.frames - 1)]
         if keep_marks.sum() > 0.5 * len(self.marks) and not keep_marks.all():
@@ -97,7 +99,7 @@ class ReferenceVoice:
             return ("reference voice is only %.0f s; unit selection needs about 60-120 s to cover the sounds" % self.seconds)
         return None
 
-    def select(self, content, voicing, jump_cost=8.0, stay_cost=4.0, candidates=10):
+    def select(self, content, voicing, jump_cost=8.0, stay_cost=4.0, candidates=10, join="binary"):
         """Unit selection: for each target frame choose a reference frame (Viterbi over target cost + join cost).
 
         content: standardised, speaker-neutral mel (frames x n_mels) from the model. voicing: per-frame voiced flag."""
@@ -133,7 +135,13 @@ class ReferenceVoice:
         for i in range(1, n):
             prev, cur = cand[i - 1], cand[i]
             delta = cur[None, :] - prev[:, None]
-            trans = np.where(delta == 1, 0.0, np.where(delta == 0, stay_cost * scale, jump_cost * scale))
+            if join == "spectral":
+                nxt = np.minimum(prev + 1, m - 1)
+                gap = np.sqrt(((self.desc[nxt][:, None, :] - self.desc[cur][None, :, :]) ** 2).mean(2))
+                shape = np.clip(gap / self.join_norm, 0.2, 1.0)
+                trans = np.where(delta == 1, 0.0, np.where(delta == 0, stay_cost * scale, jump_cost * scale * shape))
+            else:
+                trans = np.where(delta == 1, 0.0, np.where(delta == 0, stay_cost * scale, jump_cost * scale))
             tot = cost[:, None] + trans
             back[i] = np.argmin(tot, 0)
             cost = tot[back[i], np.arange(k)] + local[i]

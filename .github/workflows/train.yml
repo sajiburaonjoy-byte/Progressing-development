@@ -1,8 +1,11 @@
 name: train
 
-# Training NEVER starts by itself (a push used to start a 300-minute run and would burn the free 2000 min/month).
-# Start it by hand:  Actions -> train -> Run workflow.
+# Owner decision: every push to main starts ONE fresh 110-minute training (no old checkpoint, no old cache, no old split).
+# A newer push cancels a run that is still going (one run at a time). Free minutes: about 18 pushes a month at 110 min each.
+# Bigger runs later: Actions -> train -> Run workflow with other inputs (minutes, rounds), or change the defaults below.
 on:
+  push:
+    branches: [main, master]
   workflow_dispatch:
     inputs:
       minutes:
@@ -29,7 +32,7 @@ on:
 
 concurrency:
   group: voicelab-train
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -167,7 +170,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: voicelab-results-g4-refvoice
+          name: voicelab-results
           path: out/
           retention-days: 14
 
