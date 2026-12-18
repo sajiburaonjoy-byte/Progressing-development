@@ -1,0 +1,71 @@
+name: train-pt-stage1
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "voicelab_pt/**"
+      - "requirements-pt.txt"
+      - ".github/workflows/train_pt_stage1.yml"
+  workflow_dispatch:
+    inputs:
+      ae_minutes:
+        description: "ContentStyleAE training minutes"
+        default: "15"
+      voc_minutes:
+        description: "NeuralVocoderPT training minutes"
+        default: "15"
+      fleurs_utts:
+        description: "Google FLEURS Bengali utterances"
+        default: "1200"
+
+concurrency:
+  group: voicelab-pt-stage1
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  train-pt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: install PyTorch CPU & dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -r requirements-pt.txt
+          pip install -r requirements.txt
+      - name: fetch Google FLEURS Bengali shard
+        continue-on-error: true
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          mkdir -p work data/_stream
+          N="${{ github.event.inputs.fleurs_utts || '1200' }}"
+          python -m voicelab.fleurs fetch --split train --n "$N" --out data/_stream --work work
+      - name: train PyTorch Stage-1 AE + Neural Vocoder
+        run: |
+          AE="${{ github.event.inputs.ae_minutes || '15' }}"
+          VOC="${{ github.event.inputs.voc_minutes || '15' }}"
+          python -m voicelab_pt.train_pt --audio data/audio --stream data/_stream --roles data/roles.json --out out_pt --ae-minutes "$AE" --voc-minutes "$VOC"
+      - name: publish summary
+        if: always()
+        run: |
+          if [ -f out_pt/PT_DIAGNOSIS.txt ]; then
+            echo "```" >> "$GITHUB_STEP_SUMMARY"
+            cat out_pt/PT_DIAGNOSIS.txt >> "$GITHUB_STEP_SUMMARY"
+            echo "```" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: voicelab-pt-stage1-results
+          path: out_pt/
+          retention-days: 14
