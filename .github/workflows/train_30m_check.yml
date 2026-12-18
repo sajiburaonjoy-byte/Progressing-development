@@ -1,0 +1,110 @@
+name: train-30m-fleurs-check
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - ".github/workflows/train_30m_check.yml"
+      - "voicelab/unitlab.py"
+      - "voicelab/refvoice.py"
+      - "voicelab/fleurs.py"
+      - "tools/diagnose_ab.py"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "training minutes (20 min ~ 30 min total job)"
+        default: "20"
+      units:
+        description: "sound unit codebook size (K)"
+        default: "256"
+      fleurs_utts:
+        description: "Hugging Face google/fleurs Bengali utterances"
+        default: "1200"
+
+concurrency:
+  group: voicelab-train-30m
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  train-30m:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -r requirements.txt
+      - name: quick tests
+        run: |
+          python tests/test_voice_only.py
+          python tests/test_vocoder.py
+          python tests/test_refvoice.py
+          python tests/test_fleurs.py
+          python tests/test_fleurs_sources.py
+      - name: fetch Google FLEURS Bengali shard
+        id: fleurs
+        continue-on-error: true
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          mkdir -p work data/_stream
+          N="${{ github.event.inputs.fleurs_utts || '1200' }}"
+          python -m voicelab.fleurs fetch --split train --n "$N" --out data/_stream --work work
+          ls -la data/_stream
+      - name: record FLEURS status
+        if: always()
+        run: |
+          mkdir -p out
+          echo "fleurs fetch step: ${{ steps.fleurs.outcome }}" > out/FLEURS_STATUS.txt
+          if [ "${{ steps.fleurs.outcome }}" = "failure" ]; then
+            echo "::warning::FLEURS fetch failed; fallback to local recordings."
+            rm -rf data/_stream
+          else
+            ls data/_stream 2>/dev/null >> out/FLEURS_STATUS.txt || true
+          fi
+      - name: run 20-min training
+        run: |
+          MIN="${{ github.event.inputs.minutes || '20' }}"
+          KVAL="${{ github.event.inputs.units || '256' }}"
+          python -m voicelab.stage1 --audio data/audio --work work --out out \
+            --minutes "$MIN" --K "$KVAL" \
+            --denoise 0 --roles data/roles.json --samples 6 --fresh
+      - name: A/B diagnosis summary
+        if: always()
+        run: |
+          python tools/diagnose_ab.py
+          if [ -f out/AB_DIAGNOSIS.txt ]; then
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat out/AB_DIAGNOSIS.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: save separate 30m checkpoint
+        if: always()
+        run: |
+          if [ -d work/ckpt ]; then
+            rm -rf /tmp/ck30 && mkdir /tmp/ck30
+            cp -r work/ckpt work/state.json /tmp/ck30/
+            if [ -d work/fleurs ]; then cp -r work/fleurs /tmp/ck30/; fi
+            cd /tmp/ck30
+            git init -q -b ckpt
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add -A
+            git commit -qm "30m-diagnostic-checkpoint"
+            git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ckpt:ckpt-g9-30m
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: voicelab-30m-results
+          path: out/
+          retention-days: 14

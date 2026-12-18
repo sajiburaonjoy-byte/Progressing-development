@@ -11,7 +11,7 @@ from .nn import param
 
 
 class UnitAE:
-    def __init__(self, n_mels=64, d=96, dz=32, K=96, seed=0, stride=1, levels=1, smooth=0.0, unit_stride=1):
+    def __init__(self, n_mels=64, d=96, dz=32, K=256, seed=0, stride=1, levels=1, smooth=0.0, unit_stride=1):
         self.cfg = dict(n_mels=n_mels, d=d, dz=dz, K=K, stride=stride)
         if unit_stride > 1:
             self.cfg["unit_stride"] = unit_stride

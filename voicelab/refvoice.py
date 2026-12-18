@@ -57,7 +57,7 @@ def warp_from_pitch(reference_f0, source_f0, exponent=0.35, lo=0.85, hi=1.25):
     return float(np.clip((float(reference_f0) / max(float(source_f0), 1.0)) ** exponent, lo, hi))
 
 
-def descriptor(x, keep=20, sigma=0.8):
+def descriptor(x, keep=28, sigma=0.4):
     """Speaker-neutral content descriptor: standardised mel, cepstrally smoothed along frequency (no harmonic ripple)
     and lightly smoothed in time."""
     x = vocoder.smooth_envelope(np.asarray(x, np.float64), keep)
@@ -99,7 +99,7 @@ class ReferenceVoice:
             return ("reference voice is only %.0f s; unit selection needs about 60-120 s to cover the sounds" % self.seconds)
         return None
 
-    def select(self, content, voicing, jump_cost=8.0, stay_cost=4.0, candidates=10, join="binary"):
+    def select(self, content, voicing, jump_cost=8.0, stay_cost=4.0, candidates=10, join="spectral"):
         """Unit selection: for each target frame choose a reference frame (Viterbi over target cost + join cost).
 
         content: standardised, speaker-neutral mel (frames x n_mels) from the model. voicing: per-frame voiced flag."""
@@ -188,7 +188,7 @@ class ReferenceVoice:
         # frames that were selected (a gentle, clipped, harmonic-preserving correction; nothing is invented).
         target = self.lm[path]
         for _ in range(self.tilt_passes):
-            out = vocoder._shape_correction(out, target, keep=10, limit=2.0)
+            out = vocoder._shape_correction(out, target, keep=18, limit=1.5)
         return out
 
     def warp_content(self, content, alpha):
