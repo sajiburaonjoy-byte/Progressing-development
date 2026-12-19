@@ -1,0 +1,9 @@
+{
+ "train": {
+  "epoch": 0,
+  "pos": 1,
+  "utts": 1000,
+  "hours": 3.502
+ },
+ "minutes_used": 126.0
+}
