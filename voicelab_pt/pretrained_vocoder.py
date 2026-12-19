@@ -1,9 +1,7 @@
-"""MIT-licensed pretrained neural vocoder (microsoft/speecht5_hifigan) for 16 kHz 80-bin mel."""
-import math
+"""MIT-licensed SpeechT5HifiGan wrapper using exact SpeechT5 Slaney log10 amplitude mel."""
 import torch
 
 HF_VOCODER_ID = "microsoft/speecht5_hifigan"
-_LN10 = math.log(10.0)
 
 
 class PretrainedHiFiGAN:
@@ -15,9 +13,9 @@ class PretrainedHiFiGAN:
         self.model.eval()
 
     @torch.no_grad()
-    def render(self, natural_logmel: torch.Tensor) -> torch.Tensor:
-        mel10 = (natural_logmel / _LN10).to(self.device)
-        wav = self.model(mel10)
+    def render(self, speecht5_log10_mel: torch.Tensor) -> torch.Tensor:
+        """Convert (B, T, 80) exact SpeechT5 log10 amplitude mel -> (B, L) 16 kHz wav."""
+        wav = self.model(speecht5_log10_mel.to(self.device))
         if wav.ndim == 1:
             wav = wav.unsqueeze(0)
         return wav.cpu()

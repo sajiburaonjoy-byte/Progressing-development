@@ -65,6 +65,11 @@ jobs:
           mkdir -p work data/_stream
           N="${{ github.event.inputs.fleurs_utts || '1200' }}"
           python -m voicelab.fleurs fetch --split train --n "$N" --out data/_stream --work work
+      - name: zero-training SpeechT5 HiFi-GAN roundtrip check
+        continue-on-error: true
+        run: |
+          mkdir -p out_pt/samples
+          python tests/test_hifigan_roundtrip.py || true
       - name: train PyTorch Stage-1 AE + MPD-lite GAN Vocoder
         run: |
           AE="${{ github.event.inputs.ae_minutes || '15' }}"

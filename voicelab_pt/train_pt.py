@@ -24,6 +24,38 @@ def normalize_peak(y: np.ndarray, target_peak: float = 0.85) -> np.ndarray:
     return np.clip(y, -0.99, 0.99)
 
 
+def map_pitch_to_reference_scale(src_f0_hz: np.ndarray, ref_f0_hz: np.ndarray):
+    """Map source pitch contour strictly inside reference speaker's own median/p10-p90 register."""
+    src_f0 = np.asarray(src_f0_hz, dtype=np.float32)
+    ref_f0 = np.asarray(ref_f0_hz, dtype=np.float32)
+    src_v = src_f0[src_f0 > 20.0]
+    ref_v = ref_f0[ref_f0 > 20.0]
+    if len(src_v) < 5 or len(ref_v) < 5:
+        out_hz = src_f0.copy()
+        out_norm = np.zeros_like(out_hz, dtype=np.float32)
+        return out_hz, out_norm
+
+    src_st = 12.0 * np.log2(np.maximum(src_v, 20.0))
+    ref_st = 12.0 * np.log2(np.maximum(ref_v, 20.0))
+    src_med = float(np.median(src_st))
+    ref_med = float(np.median(ref_st))
+    src_span = max(float(np.percentile(src_st, 90) - np.percentile(src_st, 10)), 1.5)
+    ref_span = max(float(np.percentile(ref_st, 90) - np.percentile(ref_st, 10)), 1.5)
+    # Keep natural expression without letting source exceed ref scale
+    ratio = float(np.clip(ref_span / src_span, 0.5, 1.35))
+    lo_lim = float(np.percentile(ref_st, 10)) - 2.0
+    hi_lim = float(np.percentile(ref_st, 90)) + 2.0
+
+    out_hz = np.zeros_like(src_f0, dtype=np.float32)
+    out_norm = np.zeros_like(src_f0, dtype=np.float32)
+    voiced = src_f0 > 20.0
+    mapped_st = ref_med + (12.0 * np.log2(np.maximum(src_f0[voiced], 20.0)) - src_med) * ratio
+    mapped_st = np.clip(mapped_st, lo_lim, hi_lim)
+    out_hz[voiced] = (2.0 ** (mapped_st / 12.0)).astype(np.float32)
+    out_norm[voiced] = np.clip((mapped_st - ref_med) / 6.0, -3.0, 3.0).astype(np.float32)
+    return out_hz, out_norm
+
+
 def load_wav_16k(path: pathlib.Path, max_sec: float = 12.0) -> np.ndarray:
     y, sr = sf.read(str(path), dtype="float32", always_2d=False)
     if y.ndim > 1:
@@ -357,11 +389,11 @@ def main():
                 continue
             ref_it = ref_candidates[0]
             ref_mel = torch.from_numpy(ref_it["raw"]).unsqueeze(0)
-            src_v = src["f0_hz"][src["f0_hz"] > 20]
-            ref_v = ref_it["f0_hz"][ref_it["f0_hz"] > 20]
-            scale = (np.median(ref_v) / max(np.median(src_v), 50.0)) if (len(src_v) > 5 and len(ref_v) > 5) else 1.0
-            f0_shift = torch.from_numpy((src["f0_hz"] * float(np.clip(scale, 0.55, 1.85))).astype(np.float32)).unsqueeze(0)
-            mel_conv = ae.convert(c, ref_mel, f0n, enn)
+            ref_f0_pool = np.concatenate([it["f0_hz"] for it in ref_candidates[:12]])
+            mapped_hz_np, mapped_norm_np = map_pitch_to_reference_scale(src["f0_hz"], ref_f0_pool)
+            f0_shift = torch.from_numpy(mapped_hz_np).unsqueeze(0)
+            f0_mapped_n = torch.from_numpy(mapped_norm_np).unsqueeze(0)
+            mel_conv = ae.convert(c, ref_mel, f0_mapped_n, enn)
             wav_conv = voc(mel_conv, f0_shift).squeeze(0).cpu().numpy()
             sf.write(sample_dir / f"02_unseen_words_in_{ref_name}_voice.wav", normalize_peak(wav_conv), SR)
 
@@ -388,7 +420,10 @@ def main():
                 if not ref_cands:
                     continue
                 ref_mel = torch.from_numpy(ref_cands[0]["raw"]).unsqueeze(0)
-                mel_conv = ae.convert(c, ref_mel, f0n, enn)
+                ref_f0_pool = np.concatenate([it["f0_hz"] for it in ref_cands[:12]])
+                _, mapped_norm_np = map_pitch_to_reference_scale(src["f0_hz"], ref_f0_pool)
+                f0_mapped_n = torch.from_numpy(mapped_norm_np).unsqueeze(0)
+                mel_conv = ae.convert(c, ref_mel, f0_mapped_n, enn)
                 wav_hf = hf_voc.render(mel_conv).squeeze(0).numpy()
                 sf.write(sample_dir / f"0{idx}_hifigan_{ref_name}.wav", normalize_peak(wav_hf), SR)
         hifigan_ok = True
@@ -397,7 +432,7 @@ def main():
         print(f"[HiFi-GAN A/B] Skipped ({exc})")
 
     report = {
-        "schema_version": 1,
+        "schema_version": SCHEMA_VERSION,
         "fresh_start": bool(args.fresh),
         "train_speakers": train_spks,
         "train_items": len(train_items),

@@ -3,7 +3,7 @@ import os
 import pathlib
 import torch
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # v2: SpeechT5 Slaney log10 amplitude mel space
 
 
 def atomic_save(payload: dict, path: pathlib.Path):
