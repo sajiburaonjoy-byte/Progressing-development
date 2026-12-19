@@ -75,6 +75,9 @@ def main():
     _ov_txt = types.ModuleType("openvoice.text")
     _ov_txt.text_to_sequence = lambda *a, **kw: []
     sys.modules["openvoice.text"] = _ov_txt
+    _wm = types.ModuleType("wavmark")
+    _wm.load_model = lambda *a, **kw: None
+    sys.modules["wavmark"] = _wm
     from openvoice.api import ToneColorConverter
 
     converter = ToneColorConverter(cfg_path, device="cpu")
