@@ -1,0 +1,48 @@
+name: openvoice-stage1-test
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "voicelab_pt/openvoice_stage1.py"
+      - ".github/workflows/openvoice_stage1_test.yml"
+  workflow_dispatch:
+    inputs:
+      tau:
+        description: "OpenVoice tone conversion strength (0.1-0.8, default 0.3)"
+        default: "0.3"
+
+concurrency:
+  group: openvoice-stage1-test
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  run-openvoice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install OpenVoice V2 minimal deps (CPU)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libsndfile1
+          pip install --quiet torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet numpy scipy soundfile librosa huggingface_hub unidecode inflect pypinyin jieba eng_to_ipa
+          pip install --quiet --no-deps git+https://github.com/myshell-ai/OpenVoice.git
+      - name: Run zero-training OpenVoice V2 Stage-1 test
+        run: |
+          TAU="${{ github.event.inputs.tau || '0.3' }}"
+          python -m voicelab_pt.openvoice_stage1 --audio data/audio --roles data/roles.json --out out_openvoice --tau "$TAU"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: openvoice-stage1-results
+          path: out_openvoice/*.wav
+          retention-days: 14
