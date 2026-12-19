@@ -38,7 +38,7 @@ def _patch_openvoice_runtime():
     # 4. Skip optional wavmark watermarking module
     if "wavmark" not in sys.modules:
         _wm = types.ModuleType("wavmark")
-        _wm.load_model = lambda *a, **kw: None
+        _wm.load_model = lambda *a, **kw: torch.nn.Identity()
         sys.modules["wavmark"] = _wm
 
 
