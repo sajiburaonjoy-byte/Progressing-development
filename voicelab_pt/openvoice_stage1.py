@@ -2,13 +2,44 @@
 import argparse
 import json
 import pathlib
+import sys
+import types
 import numpy as np
 import soundfile as sf
 import librosa
+import torch
 from huggingface_hub import hf_hub_download
 
 REPO_ID = "myshell-ai/OpenVoiceV2"
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".ogg"}
+
+
+def _patch_openvoice_runtime():
+    """Patch all known OpenVoice V2 + modern PyTorch CPU incompatibilities upfront."""
+    # 1. Newer PyTorch removed/deprecated torch.jit.script
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn, *a, **kw: fn
+
+    # 2. Newer PyTorch defaults torch.load(weights_only=True), breaking legacy .pth ckpts
+    _orig_torch_load = torch.load
+
+    def _safe_torch_load(*args, **kwargs):
+        kwargs.setdefault("weights_only", False)
+        return _orig_torch_load(*args, **kwargs)
+
+    torch.load = _safe_torch_load
+
+    # 3. Skip unused Chinese/English text cleaners (cn2an, pypinyin, etc.)
+    if "openvoice.text" not in sys.modules:
+        _ov_txt = types.ModuleType("openvoice.text")
+        _ov_txt.text_to_sequence = lambda *a, **kw: []
+        sys.modules["openvoice.text"] = _ov_txt
+
+    # 4. Skip optional wavmark watermarking module
+    if "wavmark" not in sys.modules:
+        _wm = types.ModuleType("wavmark")
+        _wm.load_model = lambda *a, **kw: None
+        sys.modules["wavmark"] = _wm
 
 
 def normalize_peak(wav: np.ndarray, target: float = 0.85) -> np.ndarray:
@@ -26,9 +57,9 @@ def find_speaker_wavs(audio_root: pathlib.Path, spk_name: str, limit: int = 3):
         for p in sorted(spk_dir.rglob("*")):
             if p.suffix.lower() in AUDIO_EXTS:
                 paths.append(p)
-    if not paths:
+    if not paths and audio_root.exists():
         for p in sorted(audio_root.rglob("*")):
-            if p.suffix.lower() in AUDIO_EXTS and spk_name in p.name:
+            if p.suffix.lower() in AUDIO_EXTS and spk_name in str(p):
                 paths.append(p)
     return paths[:limit]
 
@@ -64,25 +95,22 @@ def main():
         if unseen:
             src_spk = unseen[0]
 
+    print(f"[OpenVoice V2] torch={torch.__version__} | audio_root={audio_root} (exists={audio_root.exists()})")
+    if audio_root.exists():
+        print("[OpenVoice V2] audio entries:", sorted(p.name for p in audio_root.iterdir())[:20])
+
     print(f"[OpenVoice V2] Downloading MIT converter from {REPO_ID}...")
     cfg_path = hf_hub_download(repo_id=REPO_ID, filename="converter/config.json")
     ckpt_path = hf_hub_download(repo_id=REPO_ID, filename="converter/checkpoint.pth")
 
-    import torch
-    if not hasattr(torch.jit, "script"):
-        torch.jit.script = lambda fn, *a, **kw: fn
-    import sys, types
-    _ov_txt = types.ModuleType("openvoice.text")
-    _ov_txt.text_to_sequence = lambda *a, **kw: []
-    sys.modules["openvoice.text"] = _ov_txt
-    _wm = types.ModuleType("wavmark")
-    _wm.load_model = lambda *a, **kw: None
-    sys.modules["wavmark"] = _wm
+    _patch_openvoice_runtime()
     from openvoice.api import ToneColorConverter
 
     converter = ToneColorConverter(cfg_path, device="cpu")
     converter.watermark_model = None
+    converter.add_watermark = lambda audio, message: audio
     converter.load_ckpt(ckpt_path)
+    print("[OpenVoice V2] Converter loaded OK!")
 
     src_files = find_speaker_wavs(audio_root, src_spk, limit=1)
     if not src_files:
