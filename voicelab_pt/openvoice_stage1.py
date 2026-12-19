@@ -1,4 +1,4 @@
-"""Zero-training Stage-1 voice conversion using MIT-licensed myshell-ai/OpenVoiceV2."""
+"""Stage-1 voice conversion using MIT myshell-ai/OpenVoiceV2 with pre-conversion pitch register matching."""
 import argparse
 import json
 import pathlib
@@ -15,12 +15,8 @@ AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".ogg"}
 
 
 def _patch_openvoice_runtime():
-    """Patch all known OpenVoice V2 + modern PyTorch CPU incompatibilities upfront."""
-    # 1. Newer PyTorch removed/deprecated torch.jit.script
     if not hasattr(torch.jit, "script"):
         torch.jit.script = lambda fn, *a, **kw: fn
-
-    # 2. Newer PyTorch defaults torch.load(weights_only=True), breaking legacy .pth ckpts
     _orig_torch_load = torch.load
 
     def _safe_torch_load(*args, **kwargs):
@@ -28,14 +24,10 @@ def _patch_openvoice_runtime():
         return _orig_torch_load(*args, **kwargs)
 
     torch.load = _safe_torch_load
-
-    # 3. Skip unused Chinese/English text cleaners (cn2an, pypinyin, etc.)
     if "openvoice.text" not in sys.modules:
         _ov_txt = types.ModuleType("openvoice.text")
         _ov_txt.text_to_sequence = lambda *a, **kw: []
         sys.modules["openvoice.text"] = _ov_txt
-
-    # 4. Skip optional wavmark watermarking module
     if "wavmark" not in sys.modules:
         _wm = types.ModuleType("wavmark")
         _wm.load_model = lambda *a, **kw: torch.nn.Identity()
@@ -50,7 +42,19 @@ def normalize_peak(wav: np.ndarray, target: float = 0.85) -> np.ndarray:
     return np.clip(wav, -1.0, 1.0)
 
 
-def find_speaker_wavs(audio_root: pathlib.Path, spk_name: str, limit: int = 3):
+def estimate_median_f0(y: np.ndarray, sr: int = 22050) -> float:
+    f0 = librosa.yin(y, fmin=65, fmax=420, sr=sr, frame_length=1024, hop_length=256)
+    rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=256)[0]
+    n = min(len(f0), len(rms))
+    f0, rms = f0[:n], rms[:n]
+    thr = float(np.percentile(rms, 40)) if n else 0.0
+    voiced = (f0 > 70) & (f0 < 400) & (rms > thr)
+    if np.sum(voiced) < 10:
+        return 0.0
+    return float(np.median(f0[voiced]))
+
+
+def find_speaker_wavs(audio_root: pathlib.Path, spk_name: str, limit: int = 5):
     paths = []
     spk_dir = audio_root / spk_name
     if spk_dir.is_dir():
@@ -70,7 +74,7 @@ def prep_wav_22k(src_path: pathlib.Path, dst_path: pathlib.Path, max_sec: float 
         y = y[:int(sr * max_sec)]
     y = normalize_peak(y, target=0.85)
     sf.write(str(dst_path), y, sr)
-    return dst_path
+    return dst_path, y
 
 
 def main():
@@ -81,6 +85,7 @@ def main():
     ap.add_argument("--tau", type=float, default=0.3)
     args = ap.parse_args()
 
+    sr = 22050
     out_dir = pathlib.Path(args.out)
     tmp_dir = out_dir / "_tmp"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -95,11 +100,6 @@ def main():
         if unseen:
             src_spk = unseen[0]
 
-    print(f"[OpenVoice V2] torch={torch.__version__} | audio_root={audio_root} (exists={audio_root.exists()})")
-    if audio_root.exists():
-        print("[OpenVoice V2] audio entries:", sorted(p.name for p in audio_root.iterdir())[:20])
-
-    print(f"[OpenVoice V2] Downloading MIT converter from {REPO_ID}...")
     cfg_path = hf_hub_download(repo_id=REPO_ID, filename="converter/config.json")
     ckpt_path = hf_hub_download(repo_id=REPO_ID, filename="converter/checkpoint.pth")
 
@@ -110,50 +110,67 @@ def main():
     converter.watermark_model = None
     converter.add_watermark = lambda audio, message: audio
     converter.load_ckpt(ckpt_path)
-    print("[OpenVoice V2] Converter loaded OK!")
 
     src_files = find_speaker_wavs(audio_root, src_spk, limit=1)
     if not src_files:
         raise SystemExit(f"No source audio found for {src_spk} under {audio_root}")
-    src_wav = prep_wav_22k(src_files[0], tmp_dir / f"src_{src_spk}.wav", max_sec=12.0)
-    sf.write(str(out_dir / f"00_source_{src_spk}.wav"), sf.read(str(src_wav))[0], 22050)
+    src_wav, src_y = prep_wav_22k(src_files[0], tmp_dir / f"src_{src_spk}.wav", max_sec=12.0, sr=sr)
+    src_f0 = estimate_median_f0(src_y, sr=sr)
+    sf.write(str(out_dir / f"00_source_{src_spk}.wav"), src_y, sr)
+    print(f"[OpenVoice V2] source={src_spk} median_f0={src_f0:.1f} Hz")
 
-    print(f"[OpenVoice V2] Extracting source embedding from {src_files[0].name}...")
-    src_se = converter.extract_se([str(src_wav)], se_save_path=str(tmp_dir / f"{src_spk}.pth"))
+    report = {"source_speaker": src_spk, "source_median_f0_hz": round(src_f0, 1), "conversions": []}
 
     for idx, ref_spk in enumerate(("speaker2", "speaker3"), start=1):
-        ref_raw = find_speaker_wavs(audio_root, ref_spk, limit=3)
+        ref_raw = find_speaker_wavs(audio_root, ref_spk, limit=5)
         if not ref_raw:
-            print(f"[OpenVoice V2] Skipping {ref_spk}: no audio found")
             continue
-        ref_prepped = []
+        ref_prepped, ref_f0s = [], []
         for k, rp in enumerate(ref_raw):
-            ref_prepped.append(str(prep_wav_22k(rp, tmp_dir / f"{ref_spk}_{k}.wav", max_sec=15.0)))
-        sf.write(str(out_dir / f"0{idx}_ref_{ref_spk}.wav"), sf.read(ref_prepped[0])[0], 22050)
+            pw, ry = prep_wav_22k(rp, tmp_dir / f"{ref_spk}_{k}.wav", max_sec=20.0, sr=sr)
+            ref_prepped.append(str(pw))
+            rf0 = estimate_median_f0(ry, sr=sr)
+            if rf0 > 0:
+                ref_f0s.append(rf0)
+        sf.write(str(out_dir / f"0{idx}_ref_{ref_spk}.wav"), sf.read(ref_prepped[0])[0], sr)
 
-        print(f"[OpenVoice V2] Converting {src_spk} -> {ref_spk} using {len(ref_prepped)} ref clip(s)...")
+        ref_f0 = float(np.median(ref_f0s)) if ref_f0s else src_f0
+        # Transpose source pitch register to match target speaker median F0 (capped to +/- 10 semitones)
+        n_steps = 0.0
+        if src_f0 > 40 and ref_f0 > 40:
+            n_steps = float(np.clip(12.0 * np.log2(ref_f0 / src_f0), -10.0, 10.0))
+
+        shifted_y = librosa.effects.pitch_shift(src_y, sr=sr, n_steps=n_steps) if abs(n_steps) >= 0.5 else src_y
+        shifted_y = normalize_peak(shifted_y, target=0.85)
+        shifted_wav = tmp_dir / f"src_shifted_to_{ref_spk}.wav"
+        sf.write(str(shifted_wav), shifted_y, sr)
+
+        src_se = converter.extract_se([str(shifted_wav)], se_save_path=str(tmp_dir / f"{src_spk}_to_{ref_spk}.pth"))
         tgt_se = converter.extract_se(ref_prepped, se_save_path=str(tmp_dir / f"{ref_spk}.pth"))
-        out_wav = out_dir / f"0{idx + 2}_openvoice_{src_spk}_in_{ref_spk}.wav"
-        converter.convert(
-            audio_src_path=str(src_wav),
-            src_se=src_se,
-            tgt_se=tgt_se,
-            output_path=str(out_wav),
-            tau=args.tau,
-        )
-        y_out, sr_out = sf.read(str(out_wav))
-        sf.write(str(out_wav), normalize_peak(y_out, target=0.85), sr_out)
-        print(f"[OpenVoice V2] Saved {out_wav.name} (sr={sr_out}, dur={len(y_out)/sr_out:.2f}s)")
+        print(f"[OpenVoice V2] {src_spk}->{ref_spk}: ref_f0={ref_f0:.1f} Hz | pitch_shift={n_steps:+.2f} st")
 
-    summary = {
-        "model": REPO_ID,
-        "license": "MIT",
-        "source_speaker": src_spk,
-        "tau": args.tau,
-        "files": sorted(p.name for p in out_dir.glob("*.wav")),
-    }
-    (out_dir / "OPEN_VOICE_REPORT.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print("[OpenVoice V2] Done!", summary["files"])
+        for tau in (0.6, 0.9):
+            tag = f"{tau:.1f}".replace(".", "p")
+            out_wav = out_dir / f"0{idx + 2}_ov_{src_spk}_in_{ref_spk}_pitchmatch_tau{tag}.wav"
+            converter.convert(
+                audio_src_path=str(shifted_wav),
+                src_se=src_se,
+                tgt_se=tgt_se,
+                output_path=str(out_wav),
+                tau=tau,
+            )
+            y_out, sr_out = sf.read(str(out_wav))
+            sf.write(str(out_wav), normalize_peak(y_out, target=0.85), sr_out)
+            report["conversions"].append({
+                "file": out_wav.name,
+                "ref_speaker": ref_spk,
+                "ref_median_f0_hz": round(ref_f0, 1),
+                "pitch_shift_st": round(n_steps, 2),
+                "tau": tau,
+            })
+
+    (out_dir / "OPEN_VOICE_REPORT.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print("[OpenVoice V2] Done!", [c["file"] for c in report["conversions"]])
 
 
 if __name__ == "__main__":
