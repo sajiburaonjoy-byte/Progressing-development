@@ -77,7 +77,8 @@ def main():
     sys.modules["openvoice.text"] = _ov_txt
     from openvoice.api import ToneColorConverter
 
-    converter = ToneColorConverter(cfg_path, device="cpu", enable_watermark=False)
+    converter = ToneColorConverter(cfg_path, device="cpu")
+    converter.watermark_model = None
     converter.load_ckpt(ckpt_path)
 
     src_files = find_speaker_wavs(audio_root, src_spk, limit=1)
