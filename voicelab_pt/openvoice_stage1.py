@@ -71,6 +71,10 @@ def main():
     import torch
     if not hasattr(torch.jit, "script"):
         torch.jit.script = lambda fn, *a, **kw: fn
+    import sys, types
+    _ov_txt = types.ModuleType("openvoice.text")
+    _ov_txt.text_to_sequence = lambda *a, **kw: []
+    sys.modules["openvoice.text"] = _ov_txt
     from openvoice.api import ToneColorConverter
 
     converter = ToneColorConverter(cfg_path, device="cpu", enable_watermark=False)
