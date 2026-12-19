@@ -13,7 +13,7 @@ from voicelab_pt.audio_pt import SR, HOP, extract_features
 from voicelab_pt.content_ae import ContentStyleAE
 from voicelab_pt.vocoder_pt import NeuralVocoderPT, MultiResSTFTLoss
 from voicelab_pt.disc_pt import MPDLite, discriminator_loss, generator_loss, feature_matching_loss
-from voicelab_pt.checkpoint_pt import save_bundle, load_bundle
+from voicelab_pt.checkpoint_pt import SCHEMA_VERSION, save_bundle, load_bundle
 
 
 def normalize_peak(y: np.ndarray, target_peak: float = 0.85) -> np.ndarray:
@@ -230,8 +230,8 @@ def main():
     ap.add_argument("--roles", default="data/roles.json")
     ap.add_argument("--work", default="work_pt")
     ap.add_argument("--out", default="out_pt")
-    ap.add_argument("--ae-minutes", type=float, default=15.0)
-    ap.add_argument("--voc-minutes", type=float, default=25.0)
+    ap.add_argument("--ae-minutes", type=float, default=35.0)
+    ap.add_argument("--voc-minutes", type=float, default=0.0)
     ap.add_argument("--codebook", type=int, default=256)
     ap.add_argument("--levels", type=int, default=2)
     ap.add_argument("--fresh", action="store_true")
@@ -263,20 +263,26 @@ def main():
     # ---------- Phase A: Resumable ContentStyleAE ----------
     ae_cfg = {"n_speakers": max(2, len(train_spks)), "codebook": args.codebook, "levels": args.levels}
     ae = ContentStyleAE(n_speakers=ae_cfg["n_speakers"], codebook_size=ae_cfg["codebook"], n_levels=ae_cfg["levels"])
-    opt_ae = torch.optim.AdamW(ae.parameters(), lr=2e-3, weight_decay=1e-4)
+    opt_ae = torch.optim.AdamW(ae.parameters(), lr=1e-3, weight_decay=1e-4)
     ae_ckpt = work_dir / "content_ae.pt"
     step_ae, ae_meta = (0, {}) if args.fresh else load_bundle(ae_ckpt, model=ae, optimizer=opt_ae, expected_cfg=ae_cfg)
+    for pg in opt_ae.param_groups:
+        pg["lr"] = 1e-3
 
     t0 = time.time()
     ae_budget = args.ae_minutes * 60.0
     last_recon, last_vq, last_adv_acc = 0.0, 0.0, 0.0
     while (time.time() - t0) < ae_budget:
-        cmvn_b, raw_b, f0n_b, enn_b, spk_b = sample_batch(train_items, spk_to_id, batch_size=8, seg_frames=64)
-        grl = min(0.5, step_ae / 400.0 * 0.5)
+        cmvn_b, raw_b, f0n_b, enn_b, spk_b = sample_batch(train_items, spk_to_id, batch_size=8, seg_frames=96)
+        grl = min(0.4, step_ae / 600.0 * 0.4)
         pred_mel, _, vq_loss, adv_logits, _ = ae(cmvn_b, raw_b, f0n_b, enn_b, grl_lambda=grl)
-        recon_loss = F.l1_loss(pred_mel, raw_b)
+        l1_mel = F.l1_loss(pred_mel, raw_b)
+        # Preserve sharp formant peaks & transitions so SpeechT5HiFiGAN doesn't buzz
+        dt_loss = F.l1_loss(pred_mel[:, 1:, :] - pred_mel[:, :-1, :], raw_b[:, 1:, :] - raw_b[:, :-1, :])
+        df_loss = F.l1_loss(pred_mel[:, :, 1:] - pred_mel[:, :, :-1], raw_b[:, :, 1:] - raw_b[:, :, :-1])
+        recon_loss = l1_mel + 0.5 * dt_loss + 0.35 * df_loss
         adv_loss = F.cross_entropy(adv_logits, spk_b)
-        loss = recon_loss + 0.5 * vq_loss + 0.25 * adv_loss
+        loss = recon_loss + 0.25 * vq_loss + 0.15 * adv_loss
         opt_ae.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(ae.parameters(), 2.0)
