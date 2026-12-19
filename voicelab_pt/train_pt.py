@@ -365,6 +365,37 @@ def main():
             wav_conv = voc(mel_conv, f0_shift).squeeze(0).cpu().numpy()
             sf.write(sample_dir / f"02_unseen_words_in_{ref_name}_voice.wav", normalize_peak(wav_conv), SR)
 
+    # --- A/B Pretrained HiFi-GAN (MIT) comparison ---
+    hifigan_ok = False
+    try:
+        from voicelab_pt.pretrained_vocoder import PretrainedHiFiGAN
+        hf_voc = PretrainedHiFiGAN()
+        with torch.no_grad():
+            c = torch.from_numpy(src["norm"]).unsqueeze(0)
+            r = torch.from_numpy(src["raw"]).unsqueeze(0)
+            f0n = torch.from_numpy(src["f0_norm"]).unsqueeze(0)
+            enn = torch.from_numpy(src["en_norm"]).unsqueeze(0)
+
+            mel_self = ae.convert(c, r, f0n, enn)
+            wav_hf_self = hf_voc.render(mel_self).squeeze(0).numpy()
+            sf.write(sample_dir / "03_hifigan_recon.wav", normalize_peak(wav_hf_self), SR)
+
+            wav_hf_gt = hf_voc.render(r).squeeze(0).numpy()
+            sf.write(sample_dir / "03_hifigan_gt_mel_check.wav", normalize_peak(wav_hf_gt), SR)
+
+            for idx, ref_name in enumerate(("speaker2", "speaker3"), start=4):
+                ref_cands = [it for it in train_items if it["spk"] == ref_name]
+                if not ref_cands:
+                    continue
+                ref_mel = torch.from_numpy(ref_cands[0]["raw"]).unsqueeze(0)
+                mel_conv = ae.convert(c, ref_mel, f0n, enn)
+                wav_hf = hf_voc.render(mel_conv).squeeze(0).numpy()
+                sf.write(sample_dir / f"0{idx}_hifigan_{ref_name}.wav", normalize_peak(wav_hf), SR)
+        hifigan_ok = True
+        print("[HiFi-GAN A/B] Rendered MIT SpeechT5HiFiGAN comparison samples!")
+    except Exception as exc:
+        print(f"[HiFi-GAN A/B] Skipped ({exc})")
+
     report = {
         "schema_version": 1,
         "fresh_start": bool(args.fresh),
@@ -382,6 +413,7 @@ def main():
         "voc_best_stft_loss": round(best_stft, 4),
         "voc_last_gan_loss": round(last_gan, 4),
         "voc_last_disc_loss": round(last_d, 4),
+        "hifigan_ab_ok": hifigan_ok,
     }
     (out_dir / "pt_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
