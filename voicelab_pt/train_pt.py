@@ -58,6 +58,20 @@ def quick_f0_and_energy(y: np.ndarray, n_frames: int):
             lag = int(np.argmax(sub)) + min_lag
             if ac[lag] > 0.35:
                 f0[i] = SR / float(lag)
+    # Smooth voiced F0 to eliminate robotic pitch-jitter buzz
+    f0_smooth = f0.copy()
+    for i in range(len(f0)):
+        if f0[i] > 20.0:
+            win_vals = f0[max(0, i - 2):min(len(f0), i + 3)]
+            v = win_vals[win_vals > 20.0]
+            if len(v) >= 2:
+                f0_smooth[i] = float(np.median(v))
+    f0_s2 = f0_smooth.copy()
+    for i in range(1, len(f0_smooth) - 1):
+        if f0_smooth[i] > 20.0 and f0_smooth[i - 1] > 20.0 and f0_smooth[i + 1] > 20.0:
+            f0_s2[i] = 0.25 * f0_smooth[i - 1] + 0.5 * f0_smooth[i] + 0.25 * f0_smooth[i + 1]
+    f0 = f0_s2
+
     # Normalize energy and F0 (speaker-relative)
     en_log = np.log(np.maximum(en, 1e-5))
     en_norm = (en_log - en_log.mean()) / (en_log.std() + 1e-4)
@@ -331,12 +345,12 @@ def main():
     (out_dir / "pt_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     summary = [
-        "=== voicelab_pt Stage-1 Diagnostic Report ===",
+        "=== voicelab_pt Stage-1 Diagnostic Report (v2 anti-metallic) ===",
         f"Training speakers ({len(train_spks)}): {train_spks}",
-        f"ContentStyleAE steps: {step_ae} | recon_L1={report[ae_final_recon_l1]} | vq_loss={report[ae_final_vq_loss]}",
-        f"Speaker-leak adversarial acc: {report[ae_adv_speaker_acc]} (chance={report[chance_speaker_acc]} — lower is better!)",
-        f"Unseen speaker (speaker4) recon_L1: {report[unseen_recon_l1]}",
-        f"NeuralVocoderPT steps: {step_voc} | final_MRSTFT_loss={report[voc_final_stft_loss]}",
+        f"ContentStyleAE steps: {step_ae} | recon_L1={report.get('ae_final_recon_l1')} | vq_loss={report.get('ae_final_vq_loss')}",
+        f"Speaker-leak adversarial acc: {report.get('ae_adv_speaker_acc')} (chance={report.get('chance_speaker_acc')})",
+        f"Unseen speaker (speaker4) recon_L1: {report.get('unseen_recon_l1')}",
+        f"NeuralVocoderPT steps: {step_voc} | final_MRSTFT_loss={report.get('voc_final_stft_loss')}",
         f"Samples saved to: {sample_dir}/",
     ]
     diag = "\n".join(summary) + "\n"

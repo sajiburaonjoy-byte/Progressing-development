@@ -14,7 +14,7 @@ on:
         default: "15"
       voc_minutes:
         description: "NeuralVocoderPT training minutes"
-        default: "15"
+        default: "25"
       fleurs_utts:
         description: "Google FLEURS Bengali utterances"
         default: "1200"
@@ -29,7 +29,7 @@ permissions:
 jobs:
   train-pt:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -53,7 +53,7 @@ jobs:
       - name: train PyTorch Stage-1 AE + Neural Vocoder
         run: |
           AE="${{ github.event.inputs.ae_minutes || '15' }}"
-          VOC="${{ github.event.inputs.voc_minutes || '15' }}"
+          VOC="${{ github.event.inputs.voc_minutes || '25' }}"
           python -m voicelab_pt.train_pt --audio data/audio --stream data/_stream --roles data/roles.json --out out_pt --ae-minutes "$AE" --voc-minutes "$VOC"
       - name: publish summary
         if: always()
