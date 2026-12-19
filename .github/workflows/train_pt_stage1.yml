@@ -13,18 +13,21 @@ on:
         description: "ContentStyleAE training minutes"
         default: "15"
       voc_minutes:
-        description: "NeuralVocoderPT training minutes"
+        description: "NeuralVocoderPT+MPD training minutes"
         default: "25"
       fleurs_utts:
         description: "Google FLEURS Bengali utterances"
         default: "1200"
+      fresh_start:
+        description: "true = ignore ckpt-pt-stage1 and train from step 0"
+        default: "false"
 
 concurrency:
   group: voicelab-pt-stage1
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   train-pt:
@@ -42,6 +45,18 @@ jobs:
           sudo apt-get install -y -qq ffmpeg
           pip install -r requirements-pt.txt
           pip install -r requirements.txt
+      - name: restore resumable checkpoint (ckpt-pt-stage1)
+        run: |
+          mkdir -p work_pt
+          FRESH="${{ github.event.inputs.fresh_start || 'false' }}"
+          if [ "$FRESH" = "true" ]; then
+            echo "fresh_start=true: skipping checkpoint restore"
+          elif git fetch --depth=1 origin ckpt-pt-stage1 2>/dev/null; then
+            git archive FETCH_HEAD | tar -x -C work_pt
+            echo "Resumed from ckpt-pt-stage1 branch"
+          else
+            echo "No ckpt-pt-stage1 branch yet; starting fresh"
+          fi
       - name: fetch Google FLEURS Bengali shard
         continue-on-error: true
         env:
@@ -50,11 +65,27 @@ jobs:
           mkdir -p work data/_stream
           N="${{ github.event.inputs.fleurs_utts || '1200' }}"
           python -m voicelab.fleurs fetch --split train --n "$N" --out data/_stream --work work
-      - name: train PyTorch Stage-1 AE + Neural Vocoder
+      - name: train PyTorch Stage-1 AE + MPD-lite GAN Vocoder
         run: |
           AE="${{ github.event.inputs.ae_minutes || '15' }}"
           VOC="${{ github.event.inputs.voc_minutes || '25' }}"
-          python -m voicelab_pt.train_pt --audio data/audio --stream data/_stream --roles data/roles.json --out out_pt --ae-minutes "$AE" --voc-minutes "$VOC"
+          FRESH_ARG=""
+          if [ "${{ github.event.inputs.fresh_start || 'false' }}" = "true" ]; then FRESH_ARG="--fresh"; fi
+          python -m voicelab_pt.train_pt --audio data/audio --stream data/_stream --roles data/roles.json --work work_pt --out out_pt --ae-minutes "$AE" --voc-minutes "$VOC" $FRESH_ARG
+      - name: save resumable checkpoint (ckpt-pt-stage1)
+        if: always()
+        run: |
+          if [ -d work_pt/ckpt ]; then
+            rm -rf /tmp/ckpt_pt && mkdir /tmp/ckpt_pt
+            cp -r work_pt/ckpt /tmp/ckpt_pt/
+            cd /tmp/ckpt_pt
+            git init -q -b ckpt
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add -A
+            git commit -qm "voicelab_pt-stage1-checkpoint"
+            git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ckpt:ckpt-pt-stage1
+          fi
       - name: publish summary
         if: always()
         run: |

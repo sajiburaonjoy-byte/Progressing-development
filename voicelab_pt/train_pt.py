@@ -1,4 +1,4 @@
-"""Stage-1 PyTorch CPU trainer: ContentStyleAE (RVQ+GRL) + NeuralVocoderPT (NSF-Lite)."""
+"""Stage-1 PyTorch CPU trainer v3: Resumable ContentStyleAE + MPD-lite GAN Vocoder."""
 import argparse
 import json
 import pathlib
@@ -9,9 +9,19 @@ import soundfile as sf
 import torch
 import torch.nn.functional as F
 
-from voicelab_pt.audio_pt import SR, HOP, extract_features, wav_to_logmel
+from voicelab_pt.audio_pt import SR, HOP, extract_features
 from voicelab_pt.content_ae import ContentStyleAE
 from voicelab_pt.vocoder_pt import NeuralVocoderPT, MultiResSTFTLoss
+from voicelab_pt.disc_pt import MPDLite, discriminator_loss, generator_loss, feature_matching_loss
+from voicelab_pt.checkpoint_pt import save_bundle, load_bundle
+
+
+def normalize_peak(y: np.ndarray, target_peak: float = 0.85) -> np.ndarray:
+    y = np.asarray(y, dtype=np.float32)
+    pk = float(np.abs(y).max())
+    if pk > 1e-4:
+        y = y * (target_peak / pk)
+    return np.clip(y, -0.99, 0.99)
 
 
 def load_wav_16k(path: pathlib.Path, max_sec: float = 12.0) -> np.ndarray:
@@ -19,7 +29,6 @@ def load_wav_16k(path: pathlib.Path, max_sec: float = 12.0) -> np.ndarray:
     if y.ndim > 1:
         y = y.mean(axis=1)
     if sr != SR:
-        # Simple linear resample fallback (CPU safe, no librosa required)
         n_out = int(round(len(y) * SR / float(sr)))
         if n_out < 1:
             return np.zeros(0, dtype=np.float32)
@@ -33,12 +42,10 @@ def load_wav_16k(path: pathlib.Path, max_sec: float = 12.0) -> np.ndarray:
 
 
 def quick_f0_and_energy(y: np.ndarray, n_frames: int):
-    """Fast autocorrelation F0 estimate (Hz) + normalized RMS energy aligned to HOP."""
     win = 1024
     f0 = np.zeros(n_frames, dtype=np.float32)
     en = np.zeros(n_frames, dtype=np.float32)
-    min_lag = SR // 420
-    max_lag = SR // 65
+    min_lag, max_lag = SR // 420, SR // 65
     for i in range(n_frames):
         s = i * HOP
         seg = y[s:s + win]
@@ -56,23 +63,23 @@ def quick_f0_and_energy(y: np.ndarray, n_frames: int):
         if max_lag < len(ac):
             sub = ac[min_lag:max_lag]
             lag = int(np.argmax(sub)) + min_lag
-            if ac[lag] > 0.35:
+            if ac[lag] > 0.38:
                 f0[i] = SR / float(lag)
-    # Smooth voiced F0 to eliminate robotic pitch-jitter buzz
-    f0_smooth = f0.copy()
+
+    # 5-frame median + 3-frame smoothing removes robotic pitch-jitter buzz
+    f0_sm = f0.copy()
     for i in range(len(f0)):
         if f0[i] > 20.0:
-            win_vals = f0[max(0, i - 2):min(len(f0), i + 3)]
-            v = win_vals[win_vals > 20.0]
+            vals = f0[max(0, i - 2):min(len(f0), i + 3)]
+            v = vals[vals > 20.0]
             if len(v) >= 2:
-                f0_smooth[i] = float(np.median(v))
-    f0_s2 = f0_smooth.copy()
-    for i in range(1, len(f0_smooth) - 1):
-        if f0_smooth[i] > 20.0 and f0_smooth[i - 1] > 20.0 and f0_smooth[i + 1] > 20.0:
-            f0_s2[i] = 0.25 * f0_smooth[i - 1] + 0.5 * f0_smooth[i] + 0.25 * f0_smooth[i + 1]
+                f0_sm[i] = float(np.median(v))
+    f0_s2 = f0_sm.copy()
+    for i in range(1, len(f0_sm) - 1):
+        if f0_sm[i] > 20.0 and f0_sm[i - 1] > 20.0 and f0_sm[i + 1] > 20.0:
+            f0_s2[i] = 0.25 * f0_sm[i - 1] + 0.5 * f0_sm[i] + 0.25 * f0_sm[i + 1]
     f0 = f0_s2
 
-    # Normalize energy and F0 (speaker-relative)
     en_log = np.log(np.maximum(en, 1e-5))
     en_norm = (en_log - en_log.mean()) / (en_log.std() + 1e-4)
     voiced = f0 > 20.0
@@ -86,7 +93,7 @@ def quick_f0_and_energy(y: np.ndarray, n_frames: int):
     return f0.astype(np.float32), f0_norm.astype(np.float32), en_norm.astype(np.float32)
 
 
-def collect_clips(dirs, roles_path: pathlib.Path, max_per_spk: int = 80):
+def collect_clips(dirs, roles_path: pathlib.Path, max_per_spk: int = 90):
     roles = json.loads(roles_path.read_text(encoding="utf-8"))
     unseen_set = set(roles.get("unseen", []))
     excluded_set = set(roles.get("excluded", [])) | set(roles.get("situation", []))
@@ -123,14 +130,8 @@ def build_feature_cache(clips_by_spk):
                     continue
                 f0_hz, f0_norm, en_norm = quick_f0_and_energy(y, raw.shape[0])
                 items.append({
-                    "spk": spk,
-                    "path": str(p),
-                    "y": y,
-                    "raw": raw,
-                    "norm": norm,
-                    "f0_hz": f0_hz,
-                    "f0_norm": f0_norm,
-                    "en_norm": en_norm,
+                    "spk": spk, "path": str(p), "y": y, "raw": raw, "norm": norm,
+                    "f0_hz": f0_hz, "f0_norm": f0_norm, "en_norm": en_norm,
                 })
             except Exception:
                 continue
@@ -143,7 +144,6 @@ def sample_batch(items, spk_to_id, batch_size=8, seg_frames=64):
         it = random.choice(items)
         T = it["raw"].shape[0]
         if T <= seg_frames:
-            s = 0
             r = np.pad(it["raw"], ((0, seg_frames - T), (0, 0)), mode="edge")
             n = np.pad(it["norm"], ((0, seg_frames - T), (0, 0)), mode="edge")
             f0n = np.pad(it["f0_norm"], (0, seg_frames - T))
@@ -172,7 +172,6 @@ def sample_vocoder_batch(items, batch_size=4, seg_frames=32):
         it = random.choice(items)
         T = it["raw"].shape[0]
         if T <= seg_frames:
-            s = 0
             mel = np.pad(it["raw"], ((0, seg_frames - T), (0, 0)), mode="edge")
             f0 = np.pad(it["f0_hz"], (0, seg_frames - T))
             wav = np.pad(it["y"][:seg_len], (0, max(0, seg_len - len(it["y"]))))
@@ -197,22 +196,24 @@ def main():
     ap.add_argument("--audio", default="data/audio")
     ap.add_argument("--stream", default="data/_stream")
     ap.add_argument("--roles", default="data/roles.json")
+    ap.add_argument("--work", default="work_pt")
     ap.add_argument("--out", default="out_pt")
     ap.add_argument("--ae-minutes", type=float, default=15.0)
-    ap.add_argument("--voc-minutes", type=float, default=15.0)
+    ap.add_argument("--voc-minutes", type=float, default=25.0)
     ap.add_argument("--codebook", type=int, default=256)
     ap.add_argument("--levels", type=int, default=2)
+    ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args()
 
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
 
+    work_dir = pathlib.Path(args.work) / "ckpt"
     out_dir = pathlib.Path(args.out)
     sample_dir = out_dir / "samples"
-    ckpt_dir = out_dir / "ckpt"
+    work_dir.mkdir(parents=True, exist_ok=True)
     sample_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     train_clips, unseen_clips = collect_clips(
         [pathlib.Path(args.audio), pathlib.Path(args.stream)],
@@ -223,25 +224,24 @@ def main():
     unseen_items = build_feature_cache(unseen_clips)
     train_spks = sorted({it["spk"] for it in train_items})
     spk_to_id = {s: i for i, s in enumerate(train_spks)}
-    print(f"Loaded train items={len(train_items)} ({len(train_spks)} speakers: {train_spks}) | unseen items={len(unseen_items)}")
+    print(f"Loaded train={len(train_items)} ({len(train_spks)} spks) | unseen={len(unseen_items)}")
     if not train_items:
         raise SystemExit("No training audio found!")
 
-    # ---------- Phase A: ContentStyleAE (RVQ + GRL) ----------
-    ae = ContentStyleAE(
-        n_speakers=max(2, len(train_spks)),
-        codebook_size=args.codebook,
-        n_levels=args.levels,
-    )
+    # ---------- Phase A: Resumable ContentStyleAE ----------
+    ae_cfg = {"n_speakers": max(2, len(train_spks)), "codebook": args.codebook, "levels": args.levels}
+    ae = ContentStyleAE(n_speakers=ae_cfg["n_speakers"], codebook_size=ae_cfg["codebook"], n_levels=ae_cfg["levels"])
     opt_ae = torch.optim.AdamW(ae.parameters(), lr=2e-3, weight_decay=1e-4)
+    ae_ckpt = work_dir / "content_ae.pt"
+    step_ae, ae_meta = (0, {}) if args.fresh else load_bundle(ae_ckpt, model=ae, optimizer=opt_ae, expected_cfg=ae_cfg)
+
     t0 = time.time()
     ae_budget = args.ae_minutes * 60.0
-    step_ae = 0
     last_recon, last_vq, last_adv_acc = 0.0, 0.0, 0.0
     while (time.time() - t0) < ae_budget:
         cmvn_b, raw_b, f0n_b, enn_b, spk_b = sample_batch(train_items, spk_to_id, batch_size=8, seg_frames=64)
         grl = min(0.5, step_ae / 400.0 * 0.5)
-        pred_mel, codes, vq_loss, adv_logits, _ = ae(cmvn_b, raw_b, f0n_b, enn_b, grl_lambda=grl)
+        pred_mel, _, vq_loss, adv_logits, _ = ae(cmvn_b, raw_b, f0n_b, enn_b, grl_lambda=grl)
         recon_loss = F.l1_loss(pred_mel, raw_b)
         adv_loss = F.cross_entropy(adv_logits, spk_b)
         loss = recon_loss + 0.5 * vq_loss + 0.25 * adv_loss
@@ -253,53 +253,92 @@ def main():
         last_recon = float(recon_loss.item())
         last_vq = float(vq_loss.item())
         last_adv_acc = float((adv_logits.argmax(dim=-1) == spk_b).float().mean().item())
-        if step_ae % 100 == 0:
+        if step_ae % 200 == 0:
             print(f"[AE step {step_ae}] recon={last_recon:.4f} vq={last_vq:.4f} spk_acc={last_adv_acc:.2f} elapsed={time.time()-t0:.0f}s")
 
-    # Measure unseen reconstruction error
     ae.eval()
     unseen_err = None
     if unseen_items:
-        errs = []
         with torch.no_grad():
+            errs = []
             for it in unseen_items[:8]:
-                c = torch.from_numpy(it["norm"]).unsqueeze(0)
-                r = torch.from_numpy(it["raw"]).unsqueeze(0)
-                f0n = torch.from_numpy(it["f0_norm"]).unsqueeze(0)
-                enn = torch.from_numpy(it["en_norm"]).unsqueeze(0)
-                pred, _, _, _, _ = ae(c, r, f0n, enn, grl_lambda=0.0)
-                errs.append(float(F.l1_loss(pred, r).item()))
-        unseen_err = float(np.mean(errs))
+                pred, _, _, _, _ = ae(
+                    torch.from_numpy(it["norm"]).unsqueeze(0),
+                    torch.from_numpy(it["raw"]).unsqueeze(0),
+                    torch.from_numpy(it["f0_norm"]).unsqueeze(0),
+                    torch.from_numpy(it["en_norm"]).unsqueeze(0),
+                    grl_lambda=0.0,
+                )
+                errs.append(float(F.l1_loss(pred, torch.from_numpy(it["raw"]).unsqueeze(0)).item()))
+            unseen_err = float(np.mean(errs))
 
-    torch.save({"ae": ae.state_dict(), "speakers": train_spks, "codebook": args.codebook, "levels": args.levels}, ckpt_dir / "content_ae.pt")
+    save_bundle(ae_ckpt, model=ae, optimizer=opt_ae, step=step_ae, cfg=ae_cfg, meta={"speakers": train_spks, "last_recon": last_recon})
 
-    # ---------- Phase B: NeuralVocoderPT (NSF-Lite) ----------
-    voc = NeuralVocoderPT()
+    # ---------- Phase B: Resumable NeuralVocoderPT + MPD-lite GAN ----------
+    voc_cfg = {"channels": 256, "n_harmonics": 16}
+    disc_cfg = {"periods": [2, 3, 5, 7]}
+    voc = NeuralVocoderPT(channels=voc_cfg["channels"])
+    disc = MPDLite(periods=tuple(disc_cfg["periods"]))
     stft_loss_fn = MultiResSTFTLoss()
-    opt_voc = torch.optim.AdamW(voc.parameters(), lr=1e-3, weight_decay=1e-5)
+    opt_voc = torch.optim.AdamW(voc.parameters(), lr=8e-4, weight_decay=1e-5)
+    opt_disc = torch.optim.AdamW(disc.parameters(), lr=4e-4, weight_decay=1e-5)
+
+    voc_ckpt = work_dir / "vocoder_pt.pt"
+    disc_ckpt = work_dir / "disc_pt.pt"
+    step_voc, voc_meta = (0, {}) if args.fresh else load_bundle(voc_ckpt, model=voc, optimizer=opt_voc, expected_cfg=voc_cfg)
+    if not args.fresh:
+        load_bundle(disc_ckpt, model=disc, optimizer=opt_disc, expected_cfg=disc_cfg)
+
     t1 = time.time()
     voc_budget = args.voc_minutes * 60.0
-    step_voc = 0
-    last_voc = 0.0
+    last_stft, last_gan, last_d = 0.0, 0.0, 0.0
     while (time.time() - t1) < voc_budget:
         mel_b, f0_b, wav_b = sample_vocoder_batch(train_items, batch_size=4, seg_frames=32)
         pred_wav = voc(mel_b, f0_b)
-        loss_v = stft_loss_fn(pred_wav, wav_b)
+        L = min(pred_wav.shape[-1], wav_b.shape[-1])
+        real_w = wav_b[..., :L].unsqueeze(1)
+        fake_w = pred_wav[..., :L].unsqueeze(1)
+
+        # Gentle GAN warmup after step 600 so STFT anchors first
+        use_gan = step_voc >= 600
+        if use_gan:
+            r_outs, f_outs, _, _ = disc(real_w, fake_w.detach())
+            d_loss = discriminator_loss(r_outs, f_outs)
+            opt_disc.zero_grad()
+            d_loss.backward()
+            torch.nn.utils.clip_grad_norm_(disc.parameters(), 2.0)
+            opt_disc.step()
+            last_d = float(d_loss.item())
+
+        stft_l = stft_loss_fn(pred_wav[..., :L], wav_b[..., :L])
+        if use_gan:
+            _, f_outs_g, r_fmaps, f_fmaps = disc(real_w, fake_w)
+            g_adv = generator_loss(f_outs_g)
+            fm_l = feature_matching_loss(r_fmaps, f_fmaps)
+            g_loss = stft_l + 0.15 * g_adv + 2.0 * fm_l
+            last_gan = float(g_adv.item())
+        else:
+            g_loss = stft_l
+
         opt_voc.zero_grad()
-        loss_v.backward()
+        g_loss.backward()
         torch.nn.utils.clip_grad_norm_(voc.parameters(), 2.0)
         opt_voc.step()
+
         step_voc += 1
-        last_voc = float(loss_v.item())
-        if step_voc % 100 == 0:
-            print(f"[VOC step {step_voc}] stft_loss={last_voc:.4f} elapsed={time.time()-t1:.0f}s")
+        last_stft = float(stft_l.item())
+        if step_voc % 200 == 0:
+            print(f"[VOC step {step_voc}] stft={last_stft:.4f} gan={last_gan:.3f} d={last_d:.3f} elapsed={time.time()-t1:.0f}s")
 
-    torch.save({"vocoder": voc.state_dict()}, ckpt_dir / "vocoder_pt.pt")
+    prev_best = voc_meta.get("best_stft_loss", 99.0)
+    best_stft = min(prev_best, last_stft)
+    save_bundle(voc_ckpt, model=voc, optimizer=opt_voc, step=step_voc, cfg=voc_cfg, meta={"best_stft_loss": best_stft})
+    save_bundle(disc_ckpt, model=disc, optimizer=opt_disc, step=step_voc, cfg=disc_cfg, meta={})
 
-    # ---------- Phase C: Generate Listening Samples ----------
+    # ---------- Phase C: Generate Peak-Normalized Listening Samples ----------
     voc.eval()
     src = unseen_items[0] if unseen_items else train_items[0]
-    sf.write(sample_dir / "00_unseen_original.wav", src["y"], SR)
+    sf.write(sample_dir / "00_unseen_original.wav", normalize_peak(src["y"]), SR)
 
     with torch.no_grad():
         c = torch.from_numpy(src["norm"]).unsqueeze(0)
@@ -308,50 +347,62 @@ def main():
         f0n = torch.from_numpy(src["f0_norm"]).unsqueeze(0)
         enn = torch.from_numpy(src["en_norm"]).unsqueeze(0)
 
-        # Self reconstruction through neural pipeline
         mel_self = ae.convert(c, r, f0n, enn)
         wav_self = voc(mel_self, f0_hz).squeeze(0).cpu().numpy()
-        sf.write(sample_dir / "01_unseen_neural_recon.wav", wav_self, SR)
+        sf.write(sample_dir / "01_unseen_neural_recon.wav", normalize_peak(wav_self), SR)
 
-        # Cross-speaker conversion to speaker2 & speaker3
         for ref_name in ("speaker2", "speaker3"):
             ref_candidates = [it for it in train_items if it["spk"] == ref_name]
             if not ref_candidates:
                 continue
             ref_it = ref_candidates[0]
             ref_mel = torch.from_numpy(ref_it["raw"]).unsqueeze(0)
-            # Shift source pitch median smoothly toward reference speaker median
             src_v = src["f0_hz"][src["f0_hz"] > 20]
             ref_v = ref_it["f0_hz"][ref_it["f0_hz"] > 20]
             scale = (np.median(ref_v) / max(np.median(src_v), 50.0)) if (len(src_v) > 5 and len(ref_v) > 5) else 1.0
             f0_shift = torch.from_numpy((src["f0_hz"] * float(np.clip(scale, 0.55, 1.85))).astype(np.float32)).unsqueeze(0)
             mel_conv = ae.convert(c, ref_mel, f0n, enn)
             wav_conv = voc(mel_conv, f0_shift).squeeze(0).cpu().numpy()
-            sf.write(sample_dir / f"02_unseen_words_in_{ref_name}_voice.wav", wav_conv, SR)
+            sf.write(sample_dir / f"02_unseen_words_in_{ref_name}_voice.wav", normalize_peak(wav_conv), SR)
 
     report = {
+        "schema_version": 1,
+        "fresh_start": bool(args.fresh),
         "train_speakers": train_spks,
         "train_items": len(train_items),
         "unseen_items": len(unseen_items),
-        "ae_steps": step_ae,
+        "ae_total_steps": step_ae,
         "ae_final_recon_l1": round(last_recon, 4),
         "ae_final_vq_loss": round(last_vq, 4),
         "ae_adv_speaker_acc": round(last_adv_acc, 4),
-        "unseen_recon_l1": round(unseen_err, 4) if unseen_err is not None else None,
-        "voc_steps": step_voc,
-        "voc_final_stft_loss": round(last_voc, 4),
         "chance_speaker_acc": round(1.0 / max(1, len(train_spks)), 4),
+        "unseen_recon_l1": round(unseen_err, 4) if unseen_err is not None else None,
+        "voc_total_steps": step_voc,
+        "voc_final_stft_loss": round(last_stft, 4),
+        "voc_best_stft_loss": round(best_stft, 4),
+        "voc_last_gan_loss": round(last_gan, 4),
+        "voc_last_disc_loss": round(last_d, 4),
     }
     (out_dir / "pt_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
+    r_l1 = report["ae_final_recon_l1"]
+    r_vq = report["ae_final_vq_loss"]
+    r_spk = report["ae_adv_speaker_acc"]
+    r_ch = report["chance_speaker_acc"]
+    r_un = report["unseen_recon_l1"]
+    r_st = report["voc_final_stft_loss"]
+    r_bst = report["voc_best_stft_loss"]
+    r_gl = report["voc_last_gan_loss"]
+    r_dl = report["voc_last_disc_loss"]
     summary = [
-        "=== voicelab_pt Stage-1 Diagnostic Report (v2 anti-metallic) ===",
+        "=== voicelab_pt v3 (MPD-lite GAN + Resumable Checkpoint) ===",
         f"Training speakers ({len(train_spks)}): {train_spks}",
-        f"ContentStyleAE steps: {step_ae} | recon_L1={report.get('ae_final_recon_l1')} | vq_loss={report.get('ae_final_vq_loss')}",
-        f"Speaker-leak adversarial acc: {report.get('ae_adv_speaker_acc')} (chance={report.get('chance_speaker_acc')})",
-        f"Unseen speaker (speaker4) recon_L1: {report.get('unseen_recon_l1')}",
-        f"NeuralVocoderPT steps: {step_voc} | final_MRSTFT_loss={report.get('voc_final_stft_loss')}",
-        f"Samples saved to: {sample_dir}/",
+        f"ContentStyleAE total steps: {step_ae} | recon_L1={r_l1} | vq_loss={r_vq}",
+        f"Speaker-leak acc: {r_spk} (chance={r_ch})",
+        f"Unseen speaker (speaker4) recon_L1: {r_un}",
+        f"NeuralVocoderPT+MPD total steps: {step_voc} | STFT={r_st} (best={r_bst})",
+        f"GAN G_loss={r_gl} | D_loss={r_dl}",
+        f"Normalized WAV samples saved to: {sample_dir}/ (peak=0.85)",
     ]
     diag = "\n".join(summary) + "\n"
     (out_dir / "PT_DIAGNOSIS.txt").write_text(diag, encoding="utf-8")
