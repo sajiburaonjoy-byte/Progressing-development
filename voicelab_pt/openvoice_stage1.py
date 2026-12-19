@@ -68,6 +68,9 @@ def main():
     cfg_path = hf_hub_download(repo_id=REPO_ID, filename="converter/config.json")
     ckpt_path = hf_hub_download(repo_id=REPO_ID, filename="converter/checkpoint.pth")
 
+    import torch
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn, *a, **kw: fn
     from openvoice.api import ToneColorConverter
 
     converter = ToneColorConverter(cfg_path, device="cpu", enable_watermark=False)
