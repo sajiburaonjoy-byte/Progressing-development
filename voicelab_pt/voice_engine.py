@@ -167,6 +167,7 @@ class BaseBengaliTTS:
 
     def __init__(self, device: str = "cpu"):
         import torch
+        _patch_openvoice_runtime()
         from parler_tts import ParlerTTSForConditionalGeneration
         from transformers import AutoTokenizer
 

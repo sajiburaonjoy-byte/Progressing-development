@@ -5,6 +5,7 @@ on:
     branches: [main, master]
     paths:
       - ".github/workflows/voice_engine_tts.yml"
+      - "voicelab_pt/voice_engine.py"
   workflow_dispatch:
     inputs:
       voice_name:
