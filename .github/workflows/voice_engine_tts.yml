@@ -1,0 +1,71 @@
+name: voice-engine-tts
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - ".github/workflows/voice_engine_tts.yml"
+  workflow_dispatch:
+    inputs:
+      voice_name:
+        description: "Voice folder under data/audio/ (e.g. speaker2 or speaker3)"
+        default: "speaker2"
+      text:
+        description: "Bengali text to synthesize in the reference voice"
+        default: "আজকের ভিডিওতে আমরা শিখবো কীভাবে একবার নমুনা অডিও দিয়েই বাংলা লেখা থেকে নিজের কণ্ঠে অডিও তৈরি করা যায়।"
+      tau:
+        description: "OpenVoice tone conversion strength (default 0.3)"
+        default: "0.3"
+
+concurrency:
+  group: voice-engine-tts
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  run-voice-engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install Voice Engine deps (CPU, full precision)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libsndfile1
+          pip install --quiet torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet numpy scipy soundfile librosa huggingface_hub transformers parler-tts
+          pip install --quiet --no-deps git+https://github.com/myshell-ai/OpenVoice.git
+      - name: Enroll reference voice ONCE & generate Bengali TTS
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          mkdir -p out_tts voices
+          VOICE="${{ github.event.inputs.voice_name || 'speaker2' }}"
+          TEXT="${{ github.event.inputs.text || 'আজকের ভিডিওতে আমরা শিখবো কীভাবে একবার নমুনা অডিও দিয়েই বাংলা লেখা থেকে নিজের কণ্ঠে অডিও তৈরি করা যায়।' }}"
+          TAU="${{ github.event.inputs.tau || '0.3' }}"
+
+          python -m voicelab_pt.voice_engine enroll \
+            --name "$VOICE" \
+            --ref data/audio/"$VOICE"/* \
+            --voices-dir voices
+
+          python -m voicelab_pt.voice_engine speak \
+            --voice "$VOICE" \
+            --text "$TEXT" \
+            --out "out_tts/${VOICE}_ref_tts.wav" \
+            --tau "$TAU" \
+            --voices-dir voices
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: voice-engine-tts-results
+          path: |
+            out_tts/
+            voices/
+          retention-days: 14
