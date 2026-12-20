@@ -1,0 +1,98 @@
+name: train-interpreter
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "voicelab_interp/**"
+      - "requirements-interp.txt"
+      - ".github/workflows/train_interpreter.yml"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Training minutes"
+        default: "33"
+      fleurs_utts:
+        description: "Google FLEURS Bengali utterances"
+        default: "1200"
+      fresh_start:
+        description: "true = ignore ckpt-interp and train from step 0"
+        default: "false"
+
+concurrency:
+  group: voicelab-interpreter
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  train-interpreter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -r requirements-interp.txt
+          pip install -r requirements.txt
+      - name: restore resumable checkpoint (ckpt-interp)
+        run: |
+          mkdir -p work_interp
+          FRESH="${{ github.event.inputs.fresh_start || 'false' }}"
+          if [ "$FRESH" = "true" ]; then
+            echo "fresh_start=true: skipping checkpoint restore"
+          elif git fetch --depth=1 origin ckpt-interp 2>/dev/null; then
+            git archive FETCH_HEAD | tar -x -C work_interp
+            echo "Resumed from ckpt-interp branch"
+          else
+            echo "No ckpt-interp branch yet; starting fresh"
+          fi
+      - name: fetch Google FLEURS Bengali shard
+        continue-on-error: true
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          mkdir -p work data/_stream
+          N="${{ github.event.inputs.fleurs_utts || '1200' }}"
+          python -m voicelab.fleurs fetch --split train --n "$N" --out data/_stream --work work
+      - name: train the interpreter
+        run: |
+          M="${{ github.event.inputs.minutes || '33' }}"
+          FRESH_ARG=""
+          if [ "${{ github.event.inputs.fresh_start || 'false' }}" = "true" ]; then FRESH_ARG="--fresh"; fi
+          python -m voicelab_interp.train --audio data/audio --stream data/_stream --roles data/roles.json --work work_interp --out out_interp --minutes "$M" $FRESH_ARG
+      - name: save resumable checkpoint (ckpt-interp)
+        if: always()
+        run: |
+          if [ -d work_interp/ckpt ]; then
+            rm -rf /tmp/ckpt_interp && mkdir /tmp/ckpt_interp
+            cp -r work_interp/ckpt /tmp/ckpt_interp/
+            cd /tmp/ckpt_interp
+            git init -q -b ckpt
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add -A
+            git commit -qm "voicelab_interp-checkpoint"
+            git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ckpt:ckpt-interp
+          fi
+      - name: publish summary
+        if: always()
+        run: |
+          if [ -f out_interp/INTERP_DIAGNOSIS.txt ]; then
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat out_interp/INTERP_DIAGNOSIS.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: interpreter-results
+          path: out_interp/
+          retention-days: 14
