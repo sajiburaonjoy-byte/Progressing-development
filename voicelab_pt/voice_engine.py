@@ -193,6 +193,33 @@ class BaseBengaliTTS:
         return audio.cpu().numpy().squeeze().astype(np.float32), self.sample_rate
 
 
+class EdgeBengaliScaffold:
+    """Zero-token Bengali base scaffold for quick listening tests (swappable with Parler)."""
+
+    VOICES = {
+        "female": "bn-BD-NabanitaNeural",
+        "male": "bn-BD-PradeepNeural",
+    }
+
+    def synthesize(self, text: str, gender: str = "female"):
+        import asyncio
+        import edge_tts
+        import librosa
+        voice = self.VOICES.get(gender, self.VOICES["female"])
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
+            mp3_path = pathlib.Path(tf.name)
+        try:
+            async def _run():
+                comm = edge_tts.Communicate(text, voice)
+                await comm.save(str(mp3_path))
+            asyncio.run(_run())
+            y, sr = librosa.load(str(mp3_path), sr=SAMPLE_RATE_OUT, mono=True)
+            return y.astype(np.float32), sr
+        finally:
+            if mp3_path.exists():
+                mp3_path.unlink()
+
+
 class VoiceProfileVault:
     """Layer 1: Persistent per-creator voice profiles (upload reference ONCE)."""
 
@@ -277,6 +304,7 @@ def main():
     p_speak.add_argument("--out", default="output_refvoice.wav")
     p_speak.add_argument("--tau", type=float, default=0.3)
     p_speak.add_argument("--voices-dir", default="voices")
+    p_speak.add_argument("--scaffold", choices=["parler", "edge"], default="edge")
 
     args = ap.parse_args()
     vault = VoiceProfileVault(args.voices_dir)
@@ -310,11 +338,11 @@ def main():
         gender = meta["gender"]
         print(f"[VoiceEngine] voice={meta['name']} | gender={gender} | chunks={len(chunks)} | tau={args.tau}")
 
-        tts = BaseBengaliTTS(device=device)
+        tts = EdgeBengaliScaffold() if args.scaffold == "edge" else BaseBengaliTTS(device=device)
         tone = ToneColorAdapter(device=device)
         tgt_se = torch.load(str(se_file), map_location=device)
 
-        converted_wavs = []
+        base_wavs, converted_wavs = [], []
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
             for i, chunk in enumerate(chunks):
@@ -330,11 +358,14 @@ def main():
                 src_se = tone.extract_embedding([src_path], td_path / f"src_se_{i}.pth")
                 tone.convert(src_path, src_se, tgt_se, conv_path, tau=args.tau)
                 cy, csr = sf.read(str(conv_path))
+                base_wavs.append(base_y)
                 converted_wavs.append(cy)
 
-        final_y = _stitch_with_pause(converted_wavs, SAMPLE_RATE_OUT, pause_sec=0.25)
         out_path = pathlib.Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        base_final = _stitch_with_pause(base_wavs, SAMPLE_RATE_OUT, pause_sec=0.25)
+        sf.write(str(out_path.with_name(out_path.stem + "_base.wav")), base_final, SAMPLE_RATE_OUT)
+        final_y = _stitch_with_pause(converted_wavs, SAMPLE_RATE_OUT, pause_sec=0.25)
         sf.write(str(out_path), final_y, SAMPLE_RATE_OUT)
         print(f"[VoiceEngine] Saved final reference-voice audio: {out_path} ({len(final_y)/SAMPLE_RATE_OUT:.2f}s)")
 

@@ -8,15 +8,15 @@ on:
       - "voicelab_pt/voice_engine.py"
   workflow_dispatch:
     inputs:
-      voice_name:
-        description: "Voice folder under data/audio/ (e.g. speaker2 or speaker3)"
-        default: "speaker2"
       text:
-        description: "Bengali text to synthesize in the reference voice"
+        description: "Bengali text to synthesize in both reference voices"
         default: "আজকের ভিডিওতে আমরা শিখবো কীভাবে একবার নমুনা অডিও দিয়েই বাংলা লেখা থেকে নিজের কণ্ঠে অডিও তৈরি করা যায়।"
       tau:
         description: "OpenVoice tone conversion strength (default 0.3)"
         default: "0.3"
+      scaffold:
+        description: "Base Bengali TTS scaffold (edge = zero-token test, parler = Apache 2.0)"
+        default: "edge"
 
 concurrency:
   group: voice-engine-tts
@@ -28,40 +28,45 @@ permissions:
 jobs:
   run-voice-engine:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-      - name: Install Voice Engine deps (CPU, full precision)
+      - name: Install Voice Engine deps (CPU)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg libsndfile1
           pip install --quiet torch torchaudio --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet numpy scipy soundfile librosa huggingface_hub transformers parler-tts
+          pip install --quiet numpy scipy soundfile librosa huggingface_hub edge-tts
           pip install --quiet --no-deps git+https://github.com/myshell-ai/OpenVoice.git
-      - name: Enroll reference voice ONCE & generate Bengali TTS
+      - name: Enroll speaker2 & speaker3 ONCE and generate Bengali TTS
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           mkdir -p out_tts voices
-          VOICE="${{ github.event.inputs.voice_name || 'speaker2' }}"
           TEXT="${{ github.event.inputs.text || 'আজকের ভিডিওতে আমরা শিখবো কীভাবে একবার নমুনা অডিও দিয়েই বাংলা লেখা থেকে নিজের কণ্ঠে অডিও তৈরি করা যায়।' }}"
           TAU="${{ github.event.inputs.tau || '0.3' }}"
+          SCAFFOLD="${{ github.event.inputs.scaffold || 'edge' }}"
 
-          python -m voicelab_pt.voice_engine enroll \
-            --name "$VOICE" \
-            --ref data/audio/"$VOICE"/* \
-            --voices-dir voices
+          for VOICE in speaker2 speaker3; do
+            if [ -d "data/audio/$VOICE" ]; then
+              python -m voicelab_pt.voice_engine enroll \
+                --name "$VOICE" \
+                --ref data/audio/"$VOICE"/* \
+                --voices-dir voices
 
-          python -m voicelab_pt.voice_engine speak \
-            --voice "$VOICE" \
-            --text "$TEXT" \
-            --out "out_tts/${VOICE}_ref_tts.wav" \
-            --tau "$TAU" \
-            --voices-dir voices
+              python -m voicelab_pt.voice_engine speak \
+                --voice "$VOICE" \
+                --text "$TEXT" \
+                --scaffold "$SCAFFOLD" \
+                --tau "$TAU" \
+                --out "out_tts/${VOICE}_ref_tts.wav" \
+                --voices-dir voices
+            fi
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
